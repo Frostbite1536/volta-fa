@@ -3,6 +3,8 @@
 First run on the home box. Patch: `third_party/patches/0009-qwen4exp-QSA-attention-over-the-gathered-selection.patch`.
 Later the same day: patches 0010 (a row-list attention kernel for Volta) and 0011, section 6. They supersede
 0009 as the fast path; 0011 applies on top of 0009 and 0010.
+2026-12-05: patches 0012 (switch by depth) and 0013 (sorted top-k output), section 7. They close open
+problems 1–3 of section 6.
 
 **This patch is not like 0001–0008.** It is a model-graph change (`src/models/qwen4exp.cpp`, `models.h`), not an
 sm_70 kernel, and it applies to llama.cpp **`fb8774a`** (2026-12-04), not to the base of 0001–0008
@@ -193,3 +195,68 @@ Retrieval (section 3) 3 of 3 with paths at 21k, 426k and 958k.
   does not cover.
 - 0002, 0004–0007: not checked one by one. The code around them changed (rows-only F16 conversion, new vec
   dispatch); each needs re-measuring.
+
+## 7. Switch by depth and reproducible output (2026-12-05): patches 0012 and 0013
+
+Both apply on top of 0009–0011 at `fb8774a`.
+
+**0012, `LLAMA_QSA_GATHER_MIN=N`: dense below N cached cells, the chosen path above** (open problems 1 and 3).
+
+The first attempt (compare `n_kv` with N in the graph builder) was slower than either path: 837 against 1532
+tokens/s at 128K. Cause, found by timing every ubatch and confirmed by the fix: the compute buffers are reserved
+once, for the worst-case graph, and that graph took the row-list path (its cache is full). Dense graphs then have
+another topology and grow with every ubatch, so the scheduler re-planned on every one, about 130 ms each, in both
+phases. No extra `cudaMalloc`; the time shows up in `cudaStreamSynchronize` (16.6 s against 0.7 s at 65 536
+tokens). The patch makes the path a phase: a real graph may change it, the context then reserves again for the
+worst case of the new path and rebuilds the graph, and reserve graphs follow the phase.
+
+`llama-bench`, 4× V100, tokens/s (upstream / mode 2 / mode 2 with the switch at 8192; `*` = switch at 12 288):
+
+| prompt | upstream | mode 2 | with the switch |
+| --- | --- | --- | --- |
+| 512 | 2072 | 1974 | 2035* |
+| 4 096 | 3462 | 2624 | 3439* |
+| 8 192 | 3053 | 2709 | 2858 |
+| 16 384 | 2245 | 2749 | 2831 |
+| 32 768 | 1650 | 2750 | 2791 |
+| 65 536 | 1021 | 2704 | 2682* |
+| 131 072 | 563 | 2565 | 2591* |
+| tg128, short context | 75 | 69 | 74* |
+
+`llama-server -c 1048576`, switch at 8192: retrieval (section 3) 3 of 3 with paths at 21K, 42K, 426K and 958K.
+426K prefill 2214 tokens/s with the switch, 2223 without (same conditions, one run each); 958K 1784 (one run,
+see the cold-load note below; 1822 without the switch on 12-04). "graph reallocs" stays 0. At 101K, switch point
+0 / 1 / 8192, two prompts per server start: 2530–2567 in all six runs.
+
+Not tested: more than one stream; a context that shrinks below N inside one sequence other than by a new prompt.
+
+**0013, `GGML_CUDA_TOP_K_SORTED=1`: reproducible output with the row lists** (open problem 2).
+
+The suspicion in section 6 was right about the place and wrong about "amplified rounding" being harmless.
+`top_k_radix_gather` (`ggml-cuda/top-k.cu`) places the columns above the threshold with `atomicAdd` on a per-row
+counter: the set of selected columns is fixed, their order within a row is a race. A mask built from the indices
+does not depend on the order, so upstream is bit-identical. Modes 1 and 2 sum over the selected cells in list
+order, so they round differently on every run. The patch adds a rank sort of each row after the gather (shared
+memory, the columns of a row are distinct), off unless the variable is set.
+
+Same prompt 3 times per server start, greedy, 60 tokens with log-probabilities, mode 2:
+
+| | identical log-probabilities between runs (of 60) | largest difference |
+| --- | --- | --- |
+| unsorted, 12K and 42K | 0–6; one 42K run diverged after 22 tokens | 0.23 |
+| sorted, 12K and 42K | 60 in every pair | 0 |
+| sorted, switch at 8192, 42K and 101K | 60 in every pair | 0 |
+
+Prefill at 42K: 2630 / 2624 / 2621 tokens/s sorted, 2639 / 2635 / 2639 unsorted. `test-backend-ops` on a V100
+(driver 580.196.07): `-o TOP_K` 534/534 with the variable set and unset, `-o FLASH_ATTN_EXT` 4549/4549.
+
+Not tested: k above 4096 or rows that do not fit in shared memory (left unsorted), more than one stream,
+identical output across different prompt histories.
+
+**A measurement trap found on the way: a server that pages the model in from a cold disk stays about 7 % slower.**
+426K prefill, same binary and settings: 2041 / 2059 / 2059 / 2070 tokens/s when `llama-server` read the GGUF from
+disk itself (after a boot or after `vm.drop_caches=3`), 2204–2231 in seven runs when the files were already in the
+page cache at start (restart, or `cat` of the files first). The first comparison of 0012 at 426K mixed the two
+states and showed a 7 % loss that is not there. Ruled out: the switch, the driver version (580.178 / 580.196), the
+NUMA node of the process (pinned to either node: 2231 / 2204). Mechanism not found. Until it is: read the model
+files into the page cache before starting the server, and do not compare a first load after boot with a restart.

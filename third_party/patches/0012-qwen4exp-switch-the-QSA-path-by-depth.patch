@@ -1,0 +1,133 @@
+From 466b172d57f0d0be0169b5bc828c7178efa1c4de Mon Sep 17 00:00:00 2001
+From: Frostbite1536 <125112776+Frostbite1536@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 23:42:22 -0600
+Subject: [PATCH 4/4] qwen4exp: switch the QSA path by depth
+ (LLAMA_QSA_GATHER_MIN), reserve again when it changes
+
+Dense flash attention is faster while the cache is small (it reads K/V once per tile of queries), the row
+lists are faster once it is large. LLAMA_QSA_GATHER_MIN=N keeps the dense pass below N cells.
+
+A first attempt that only compared n_kv with N was slower than either path (837 vs 1532 tokens/s at 128k).
+Cause: the compute buffers are reserved once, for the worst-case graph, and that graph took the row-list path
+(its cache is full). Dense graphs then have another topology and grow with every ubatch, so the scheduler
+re-planned on every ubatch (about 130 ms each, in both phases: per ubatch of 512 tokens 265-612 ms dense and
+309-333 ms row lists, against 148 and 190 ms without the switch). No extra cudaMalloc calls show up; the time
+is in cudaStreamSynchronize (16.6 s against 0.7 s at 65536 tokens).
+
+Now the path is a phase: a real graph may change it, the context then reserves again for the worst case of
+the new path and rebuilds the graph, and reserve graphs follow the phase instead of their own cache size.
+
+4x Tesla V100-PCIE-32GB, Qwen4-35B-A3B Q8_0, llama-bench, tokens/s
+(upstream / LLAMA_QSA_GATHER=2 / =2 with LLAMA_QSA_GATHER_MIN=8192, the last two columns at 12288 where marked *):
+  pp512     2072 / 1974 / 2035*
+  pp4096    3462 / 2624 / 3439*
+  pp8192    3053 / 2709 / 2858
+  pp16384   2245 / 2749 / 2831
+  pp32768   1650 / 2750 / 2791
+  pp65536   1021 / 2704 / 2682*
+  pp131072   563 / 2565 / 2591*
+  tg128       75 /   69 /   74*
+Switch points 4096-10240 differ by under 4% at 16k-32k; 10240 matches upstream at 8192 (3061).
+
+Not tested: llama-server with the switch, more than one stream, a context that shrinks below N again
+(the phase goes back to dense and reserves again; the code path is the same but it was not run).
+---
+ src/llama-context.cpp   | 25 +++++++++++++++++++++++++
+ src/models/qwen4exp.cpp | 23 ++++++++++++++++++++++-
+ 2 files changed, 47 insertions(+), 1 deletion(-)
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 54b30f8..45c3937 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1819,6 +1819,11 @@ bool llama_context::set_adapter_cvec(
+     return res;
+ }
+ 
++// see llama_model_qwen4exp::graph::build_layer_attn
++int  llama_qsa_phase         = 0;
++bool llama_qsa_phase_changed = false;
++bool llama_qsa_reserving     = false;
++
+ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+     if (mctx && !mctx->apply()) {
+         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
+@@ -1848,6 +1853,24 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+ 
+         gf = model.build_graph(gparams);
+ 
++        // the graph switched to another path (see llama_qsa_phase): reserve for the worst case of that path, so
++        // that its graphs are not re-planned on every ubatch, then build again (the reserve resets the scheduler)
++        if (llama_qsa_phase_changed) {
++            llama_qsa_phase_changed = false;
++            sched_need_reserve = true;
++            sched_reserve();
++
++            res = get_gf_res_prev();
++            gf_res_prev_active = nullptr;
++            res->reset();
++
++            ggml_backend_sched_reset(sched.get());
++            ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
++
++            gf = model.build_graph(graph_params(res, ubatch, mctx, gtype));
++            llama_qsa_phase_changed = false;
++        }
++
+         //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+ 
+         if (!gf) {
+@@ -3065,7 +3088,9 @@ ggml_cgraph * llama_context::graph_reserve(
+ 
+     res->reset();
+ 
++    llama_qsa_reserving = true;
+     auto * gf = model.build_graph(gparams);
++    llama_qsa_reserving = false;
+ 
+     // check the graph before scheduling: cross-backend copies break the producer chain that the check follows
+     if (!hadamard_verified && gf && (!model.hdmd.rot.empty() || !model.hdmd.inv.empty())) {
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 883730a..882cf34 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -1212,6 +1212,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa_rows(
+     return cur;
+ }
+ 
++// path of the QSA layers when LLAMA_QSA_GATHER_MIN is set: 0 dense, 1 row lists. Defined in llama-context.cpp.
++extern int  llama_qsa_phase;
++extern bool llama_qsa_phase_changed;
++extern bool llama_qsa_reserving;
++
+ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+         llm_graph_input_attn_kv * inp,
+         const llama_memory_hybrid_idx_context * mctx_hyb,
+@@ -1229,7 +1234,23 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+     // untransposed V cache of flash attention and a single stream)
+     //   1: gather with plain ops (F32)   2: ggml_flash_attn_ext_rows, the fused FP16 kernel reads the rows itself
+     static const int qsa_gather_mode = getenv("LLAMA_QSA_GATHER") != nullptr ? atoi(getenv("LLAMA_QSA_GATHER")) : 0;
+-    const bool qsa_gather = qsa && qsa_gather_mode != 0 && cparams.flash_attn && inp->mctx->get_k(ctx0, il)->ne[3] == 1;
++    bool qsa_gather = qsa && qsa_gather_mode != 0 && cparams.flash_attn && inp->mctx->get_k(ctx0, il)->ne[3] == 1;
++
++    // LLAMA_QSA_GATHER_MIN=N: keep the dense pass while the cache holds fewer than N cells, it is faster there.
++    // The compute buffers are reserved for the worst case of one path only, and a graph of the other path would be
++    // re-planned on every ubatch as it grows. So the path is a phase: a real graph may change it, which makes the
++    // context reserve again for the new path (llama_context::process_ubatch), and a reserve graph follows it.
++    static const int64_t qsa_gather_min = getenv("LLAMA_QSA_GATHER_MIN") != nullptr ? atoll(getenv("LLAMA_QSA_GATHER_MIN")) : 0;
++    if (qsa_gather && qsa_gather_min > 0) {
++        if (!llama_qsa_reserving) {
++            const int phase = (int64_t) inp_kpool->n_kv >= qsa_gather_min ? 1 : 0;
++            if (phase != llama_qsa_phase) {
++                llama_qsa_phase         = phase;
++                llama_qsa_phase_changed = true;
++            }
++        }
++        qsa_gather = llama_qsa_phase == 1;
++    }
+ 
+     ggml_tensor * live = nullptr;
+     ggml_tensor * sel = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, il, qsa_gather ? &live : nullptr) : nullptr;
+-- 
+2.53.0
+

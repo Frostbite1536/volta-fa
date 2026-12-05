@@ -1,0 +1,78 @@
+From dee232e02f3eda22a4695ac48d6513bb28a51b98 Mon Sep 17 00:00:00 2001
+From: Frostbite1536 <125112776+Frostbite1536@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 13:13:11 -0600
+Subject: [PATCH] CUDA: optional sorted output of the radix top-k
+ (GGML_CUDA_TOP_K_SORTED=1), reproducible row-list attention
+
+top_k_radix_gather places the columns above the threshold with atomicAdd on a per-row counter, so the set of
+selected columns is fixed but their order within a row changes from run to run. A mask built from the indices
+does not care. ggml_flash_attn_ext_rows sums over the selected cells in list order (and so does a gather with
+plain ops), so with the row lists of qwen4exp (LLAMA_QSA_GATHER=1/2) the same prompt gave different logits on
+every run.
+
+GGML_CUDA_TOP_K_SORTED=1 sorts each row ascending after the gather (rank sort in shared memory, the columns of
+a row are distinct). Off by default: the order of ggml_top_k is unspecified and other users do not need it.
+
+4x Tesla V100-PCIE-32GB, Qwen4-35B-A3B Q8_0, llama-server, LLAMA_QSA_GATHER=2, greedy, 60 tokens with
+logprobs, same prompt 3 times per server start:
+  unsorted, 12k and 42k prompt tokens: 0-6 of 60 logprobs identical between runs, differences up to 0.23,
+                                       one 42k run diverged after 22 tokens
+  sorted, 12k / 42k, and with LLAMA_QSA_GATHER_MIN=8192 at 42k / 101k: 60 of 60 identical in every pair
+Prompt reading at 42k: 2630 / 2624 / 2621 tokens/s sorted, 2639 / 2635 / 2639 unsorted.
+test-backend-ops on a V100: -o TOP_K 534/534 with the variable set and unset, -o FLASH_ATTN_EXT 4549/4549.
+
+Not tested: k above 4096 or rows that do not fit in shared memory (left unsorted), more than one stream.
+---
+ ggml/src/ggml-cuda/top-k.cu | 29 +++++++++++++++++++++++++++++
+ 1 file changed, 29 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/top-k.cu b/ggml/src/ggml-cuda/top-k.cu
+index 2639a66..957dea2 100644
+--- a/ggml/src/ggml-cuda/top-k.cu
++++ b/ggml/src/ggml-cuda/top-k.cu
+@@ -248,6 +248,29 @@ static __global__ void top_k_radix_gather(
+     }
+ }
+ 
++// The gather above places the columns above the threshold with an atomic counter, so their order within a row
++// changes from run to run. A consumer that sums over the selected cells in list order (ggml_flash_attn_ext_rows)
++// then rounds differently each time. This rank sort makes the order ascending; the columns of a row are distinct.
++template<int BLOCK_SIZE>
++static __global__ void top_k_sort_rows(int * __restrict__ dst, int k) {
++    extern __shared__ int vals[];
++    int * row = dst + (size_t) blockIdx.x * k;
++
++    for (int i = threadIdx.x; i < k; i += BLOCK_SIZE) {
++        vals[i] = row[i];
++    }
++    __syncthreads();
++
++    for (int i = threadIdx.x; i < k; i += BLOCK_SIZE) {
++        const int v = vals[i];
++        int rank = 0;
++        for (int j = 0; j < k; ++j) {
++            rank += vals[j] < v;
++        }
++        row[rank] = v;
++    }
++}
++
+ static void top_k_radix_cuda(
+         ggml_cuda_pool & pool,
+         const float * src, int * dst, int ncols, int64_t nrows, int k, cudaStream_t stream) {
+@@ -284,6 +307,12 @@ static void top_k_radix_cuda(
+             <<<row_grid, BLOCK_SIZE, 0, stream>>>(
+                 src, dst, histograms, states, ncols, block_cols, k, blocks_per_row);
+ 
++        // GGML_CUDA_TOP_K_SORTED=1: reproducible order (see top_k_sort_rows)
++        static const bool sorted = getenv("GGML_CUDA_TOP_K_SORTED") != nullptr && atoi(getenv("GGML_CUDA_TOP_K_SORTED")) != 0;
++        if (sorted && k <= 4096 && k * sizeof(int) <= ggml_cuda_info().devices[ggml_cuda_get_device()].smpb) {
++            top_k_sort_rows<BLOCK_SIZE><<<iter_nrows, BLOCK_SIZE, k * sizeof(int), stream>>>(dst, k);
++        }
++
+         src += (size_t) ncols * iter_nrows;
+         dst += (size_t) k     * iter_nrows;
+     }
+-- 
+2.53.0
+
