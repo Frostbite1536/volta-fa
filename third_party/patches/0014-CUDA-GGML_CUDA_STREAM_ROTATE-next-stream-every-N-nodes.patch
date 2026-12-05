@@ -1,0 +1,136 @@
+From 0c33c83e736c52f2a3d2b892ee0cc3f456e641c4 Mon Sep 17 00:00:00 2001
+From: Frostbite1536 <125112776+Frostbite1536@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 15:06:05 -0600
+Subject: [PATCH] CUDA: GGML_CUDA_STREAM_ROTATE=N, continue on the next stream
+ every N nodes (multi-GPU pipeline no longer serial)
+
+With pipeline parallelism the splits of a ubatch are queued one device after the other, and every split but the
+first starts with a wait for its input from the previous device. A launch on such a stalled stream blocks the
+calling thread once about 1000 launches are pending on it. Measured with a standalone program on a V100, driver
+580.196: launch number 1021 on a stream that waits for an event blocks until the event; with the launches spread
+over chained streams (each waits for the end of the previous one) the first block comes after 7300-8000 launches
+in total.
+
+One ubatch of qwen4exp is about 1040 launches per device (1400-1570 graph nodes), so the scheduler thread stops in
+the middle of the split of the third device until the second has finished, about 150 ms of every 186 ms ubatch
+cycle, and the first device gets no new ubatch in that time: nvprof shows each of 4 devices busy 24-37% of the
+prefill, at least one busy 96%.
+
+GGML_CUDA_STREAM_ROTATE=N: after every N graph nodes the backend records an event on its current stream, moves to
+its next stream (GGML_CUDA_MAX_STREAMS = 8, round robin) and lets it wait for that event. The order of execution
+is the same. Not combined with the concurrent events (they fork from stream 0; they are not launched while the
+rotation is on) or with CUDA graphs. Off by default.
+
+4x Tesla V100-PCIE-32GB, Qwen4-35B-A3B Q8_0, tokens/s.
+llama-bench -p 16384 (upstream split, -ub 512 / -ts 10/11/10/11 -ub 1024), with LLAMA_QSA_GATHER=2:
+  N = 0      2580 / 3482
+  N = 128    3928 / 4261
+  N = 256    3953 / 4319
+  N = 512    4211 / 4466
+  N = 700    3172 / 3649
+  N = 900    3042 / 3460
+llama-server -c 1048576 -ub 1024 -ts 10,11,10,11, switch at 8192, N = 0 / N = 512:
+  6k 2085 / 2118, 21k 3315 / 3942, 42k 3573 / 4651, 101k 3736 / 5421, 426k 3298 / 4998, 958k 2681 / 3997
+  generation unchanged (67 at 6k, 58.5 at 101k, 48 at 426k, 38.5 at 958k)
+Memory: +1.4 GB per device (a buffer pool and a cuBLAS handle per stream).
+
+Correctness: greedy, 60 tokens with logprobs, at 5k / 42k / 101k: N = 512 against N = 0 identical in all 60
+logprobs, and three runs with N = 512 identical. Retrieval of 3 planted strings 3 of 3 at 21k, 426k and 958k.
+test-backend-ops on one V100 with N = 64: FLASH_ATTN_EXT 4549/4549, TOP_K 534/534, MUL_MAT 2845/2845,
+MUL_MAT_ID 1099/1099, GET_ROWS 239/239.
+
+Not tested: other GPUs and drivers (the limit of 1021 is an observation, not a documented constant), the whole
+test-backend-ops suite, more than one sequence, a graph that uses the concurrent events.
+---
+ ggml/src/ggml-cuda/common.cuh   |  4 ++++
+ ggml/src/ggml-cuda/ggml-cuda.cu | 37 ++++++++++++++++++++++++++++++++-
+ 2 files changed, 40 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
+index 08b0d07..9a67180 100644
+--- a/ggml/src/ggml-cuda/common.cuh
++++ b/ggml/src/ggml-cuda/common.cuh
+@@ -1454,6 +1454,10 @@ struct ggml_backend_cuda_context {
+ 
+     int curr_stream_no = 0;
+ 
++    // GGML_CUDA_STREAM_ROTATE, see ggml_cuda_rotate_stream
++    int         rotate_n_nodes = 0;
++    cudaEvent_t rotate_events[GGML_CUDA_MAX_STREAMS] = {};
++
+ #ifdef USE_CUDA_GRAPH
+     // Map from first_node_ptr to cuda_graph - allows multiple graphs per context
+     // when the computation is split across CPU/GPU (e.g., with --n-cpu-moe)
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index fbac41f..5ea99f7 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -999,6 +999,11 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+     if (copy_event != nullptr) {
+         CUDA_CHECK(cudaEventDestroy(copy_event));
+     }
++    for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
++        if (rotate_events[j] != nullptr) {
++            CUDA_CHECK(cudaEventDestroy(rotate_events[j]));
++        }
++    }
+     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
+         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
+             if (streams[i][j] != nullptr) {
+@@ -3280,6 +3285,29 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
+ }
+ #endif // USE_CUDA_GRAPH
+ 
++// A launch on a stream that is stalled (it waits for an event of another device, as every split but the first does
++// with pipeline parallelism) blocks the calling thread once about 1000 launches are pending on that stream: 1021 on
++// a V100 with driver 580, and about 7500 over all streams of a device when the work is spread over chained streams.
++// One ubatch of a large graph exceeds the per-stream limit, so the thread that feeds all devices stops until the
++// stalled device starts, and the devices before it run out of work.
++// GGML_CUDA_STREAM_ROTATE=N: after every N graph nodes the backend continues on its next stream, which first waits
++// for everything queued on the previous one. The order of execution does not change.
++static int ggml_cuda_stream_rotate_nodes() {
++    static const int n = getenv("GGML_CUDA_STREAM_ROTATE") != nullptr ? atoi(getenv("GGML_CUDA_STREAM_ROTATE")) : 0;
++    return n;
++}
++
++static void ggml_cuda_rotate_stream(ggml_backend_cuda_context * cuda_ctx) {
++    const int cur = cuda_ctx->curr_stream_no;
++    if (cuda_ctx->rotate_events[cur] == nullptr) {
++        CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx->rotate_events[cur], cudaEventDisableTiming));
++    }
++    CUDA_CHECK(cudaEventRecord(cuda_ctx->rotate_events[cur], cuda_ctx->stream()));
++    cuda_ctx->curr_stream_no = (cur + 1) % GGML_CUDA_MAX_STREAMS;
++    CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), cuda_ctx->rotate_events[cur], 0));
++    cuda_ctx->rotate_n_nodes = 0;
++}
++
+ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
+     bool graph_evaluated_or_captured = false;
+ 
+@@ -3298,8 +3326,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+     size_t            n_chunks   = 0;
+ #endif // USE_CUDA_GRAPH
+ 
++    // the concurrent events fork from stream 0 and are not combined with the rotation
++    const int rotate_nodes = use_cuda_graph ? 0 : ggml_cuda_stream_rotate_nodes();
++
+     const auto try_launch_concurrent_event = [&](const ggml_tensor * node) {
+-        if (stream_ctx.concurrent_events.find(node) != stream_ctx.concurrent_events.end()) {
++        if (rotate_nodes <= 0 && stream_ctx.concurrent_events.find(node) != stream_ctx.concurrent_events.end()) {
+             concurrent_event = &stream_ctx.concurrent_events[node];
+ 
+             is_concurrent_event_active = true;
+@@ -3465,6 +3496,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                 GGML_UNUSED(integrated);
+ #endif  // NDEBUG
+ 
++                if (rotate_nodes > 0 && !is_concurrent_event_active && ++cuda_ctx->rotate_n_nodes > rotate_nodes) {
++                    ggml_cuda_rotate_stream(cuda_ctx);
++                }
++
+                 bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+                 if (!ok) {
+                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
+-- 
+2.53.0
+

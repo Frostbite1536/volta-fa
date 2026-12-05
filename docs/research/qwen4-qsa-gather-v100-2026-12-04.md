@@ -5,6 +5,7 @@ Later the same day: patches 0010 (a row-list attention kernel for Volta) and 001
 0009 as the fast path; 0011 applies on top of 0009 and 0010.
 2026-12-05: patches 0012 (switch by depth) and 0013 (sorted top-k output), section 7. They close open
 problems 1–3 of section 6.
+Same day, later: patch 0014 (stream rotation), section 8: the four cards were taking turns.
 
 **This patch is not like 0001–0008.** It is a model-graph change (`src/models/qwen4exp.cpp`, `models.h`), not an
 sm_70 kernel, and it applies to llama.cpp **`fb8774a`** (2026-12-04), not to the base of 0001–0008
@@ -260,3 +261,84 @@ page cache at start (restart, or `cat` of the files first). The first comparison
 states and showed a 7 % loss that is not there. Ruled out: the switch, the driver version (580.178 / 580.196), the
 NUMA node of the process (pinned to either node: 2231 / 2204). Mechanism not found. Until it is: read the model
 files into the page cache before starting the server, and do not compare a first load after boot with a restart.
+
+## 8. The cards of the pipeline were taking turns: patch 0014 (2026-12-05)
+
+**What the trace showed.** `nvprof --print-gpu-trace`, 16 384-token prefill, mode 2, upstream layer split, `-ub 512`.
+Prefill phase 7.13 s: at least one device busy 96 % of the time, each device 24–37 % (2.67 / 2.46 / 2.57 /
+1.73 s). Per ubatch the four stages take 86 / 78 / 82 / 55 ms and a new ubatch starts every 186 ms. Pipeline
+parallelism is enabled (4 scheduler copies) and the copies between devices are asynchronous.
+
+The "memcpy HtoD, not identified" of sections 5 and 6 is the model load: 120 copies of 272 MB (the expert
+tensors), all before the first token. Between devices there are 6 copies of 16 MB per ubatch, staged through
+host memory (shown as DtoH + HtoD), 1.6 ms each way.
+
+**Where the scheduler thread waits** (timing prints in `ggml_backend_sched_compute_splits` and around
+`ggml_cuda_compute_forward`): the input copies never take more than 2 ms, and `graph_compute_async` returns in
+4–6 ms for devices 0, 1 and 3. For device 2 it takes about 150 ms on every ubatch, always inside the same node
+near the end of the split (`hc_gate-31`, an ordinary quantized matmul). Device 2 is still waiting for the output
+of device 1 at that moment.
+
+**Cause, measured with a standalone program** (one busy stream, an event, launches of a trivial kernel on a
+stream that waits for the event; V100, driver 580.196.07, CUDA 12.4):
+
+| streams the launches are spread over (chained by events) | first launch that blocks |
+| --- | --- |
+| 1 | 1021 |
+| 2 or 8, 10 000 or 2500 launches each | 1021 (the first stream fills) |
+| 10 × 900 | 7321 |
+| 64 × 312 | 7573 |
+| 16 × 1000, 20 × 500, 200 × 100 | 8021 |
+
+A stalled stream takes 1021 launches, a device about 7300–8000 over all its streams; then the launch call blocks
+until the stream runs. One ubatch of this model is about 1040 launches per device (1400–1570 graph nodes), so
+the one thread that feeds all devices stops in the third split, and device 0 gets no new ubatch meanwhile.
+These limits are observations on one GPU model and driver, not documented constants.
+
+**0014, `GGML_CUDA_STREAM_ROTATE=N`.** After every N graph nodes the backend records an event on its current
+stream, moves to its next stream (the 8 of `GGML_CUDA_MAX_STREAMS`, round robin) and makes it wait for that
+event. The order of execution does not change. Not combined with the concurrent events (they fork from stream 0
+and are not launched while the rotation is on) or with CUDA graphs. Off by default. A design with one feeder
+thread per device was dropped: llama.cpp reuses the graph memory for the next ubatch, so the threads would need
+several graphs and split tables alive at once.
+
+`llama-bench -p 16384`, mode 2, tokens/s (upstream split with `-ub 512` / `-ts 10/11/10/11 -ub 1024`):
+
+| N | upstream split, ub 512 | 10/11/10/11, ub 1024 |
+| --- | --- | --- |
+| 0 | 2580 | 3482 |
+| 128 | 3928 | 4261 |
+| 256 | 3953 | 4319 |
+| 512 | 4211 | 4466 |
+| 700 | 3172 | 3649 |
+| 900 | 3042 | 3460 |
+
+Above about 600 nodes a stream fills again. Without the patch, two settings already help, because they change
+how much is queued on a stalled stream: an even layer split (upstream gives the third device 1540 nodes) and
+1024-token ubatches (same number of launches, twice the work).
+
+`llama-server -c 1048576 -ub 1024 -ts 10,11,10,11`, switch at 8192 (0012), sorted top-k (0013), tokens/s:
+
+| prompt | upstream split, ub 512, N = 0 | 10,11,10,11, ub 1024, N = 0 | same, N = 512 |
+| --- | --- | --- | --- |
+| 21K | 2444 | 3315 | 3942 |
+| 42K | 2557 | 3573 | 4651 |
+| 101K | 2593 | 3736 | 5421 |
+| 426K | 2214 | 3298 | 4998 |
+| 958K | 1822 (12-04, no switch) | 2681 | 3997 |
+
+Against upstream llama.cpp at 128K (563 tokens/s, section 3) that is close to 10×. Decode is unchanged (62 tokens/s
+at 21K, 48 at 426K, 38.5 at 958K). Memory +1.4 GB per device for N = 512 (a buffer pool and a cuBLAS handle per
+stream), +3 GB for ub 1024.
+
+Correctness: greedy, 60 tokens with log-probabilities at 5K / 42K / 101K — N = 512 against N = 0 identical in all
+60, three runs with N = 512 identical. Retrieval 3 of 3 with paths at 21K, 426K, 958K. `test-backend-ops` on one
+V100 with N = 64: FLASH_ATTN_EXT 4549/4549, TOP_K 534/534, MUL_MAT 2845/2845, MUL_MAT_ID 1099/1099,
+GET_ROWS 239/239.
+
+The four cards now draw 639 W on average and 853 W at peak during a 426K prefill (about 410 / 500 W before): the
+"440 W of a possible 1000 W" of section 5 was this serial pipeline.
+
+Not tested: other GPUs and drivers, the whole `test-backend-ops` suite with rotation, more than one sequence, a
+graph that uses the concurrent events. `nvprof` does not show the overlap: under the profiler the run is serial
+again (2573 tokens/s with N = 512).
