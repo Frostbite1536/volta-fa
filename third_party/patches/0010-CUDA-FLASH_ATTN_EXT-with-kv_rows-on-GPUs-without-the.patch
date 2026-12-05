@@ -1,0 +1,482 @@
+From a8d763d9e4be5b429361d3c690ce20deea7d1f28 Mon Sep 17 00:00:00 2001
+From: Frostbite1536 <125112776+Frostbite1536@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 22:36:16 -0600
+Subject: [PATCH 2/3] CUDA: FLASH_ATTN_EXT with kv_rows on GPUs without the
+ Turing MMA kernel (Volta)
+
+ggml_flash_attn_ext_rows lets every q slice attend to its own list of K/V rows. On CUDA only the MMA and vec
+kernels read K/V through kv_rows, and only on Turing and newer, so on Volta (sm_70) the op was not supported
+at all and fell back to the CPU (test-backend-ops: all 110 kv_rows cases "not supported" on a V100).
+
+This adds a kernel for F16 K/V, D = 64/128/256, no sinks, bias or softcap. The work is bound by reading the
+listed rows, so it uses no tensor cores: a warp reads one row with coalesced loads, lane l owns D/32 values,
+sums are FP32. One block per (slice, K/V head, query, group of <= 8 Q heads, part of the list); a block leaves
+the softmax of its part unnormalized and a second small kernel combines the parts exactly, so a single-token
+decode (2 queries) still fills the GPU. Partial sums are added in a fixed order.
+
+Tesla V100-PCIE-32GB, test-backend-ops -o FLASH_ATTN_EXT -b CUDA0: 4499 -> 4550 OK, 0 failures; 51 kv_rows
+cases now run against the CPU reference (48 existing ones, 3 added: one query per slice with 512 slices and
+with 1 slice at 131072 cells, and an empty slice), 62 stay unsupported (BF16/Q8_0 K/V, D = 96/512).
+---
+ ggml/src/ggml-cuda/fattn-rows.cu  | 368 ++++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/fattn-rows.cuh |   6 +
+ ggml/src/ggml-cuda/fattn.cu       |  11 +
+ tests/test-backend-ops.cpp        |   4 +
+ 4 files changed, 389 insertions(+)
+ create mode 100644 ggml/src/ggml-cuda/fattn-rows.cu
+ create mode 100644 ggml/src/ggml-cuda/fattn-rows.cuh
+
+diff --git a/ggml/src/ggml-cuda/fattn-rows.cu b/ggml/src/ggml-cuda/fattn-rows.cu
+new file mode 100644
+index 0000000..74824c6
+--- /dev/null
++++ b/ggml/src/ggml-cuda/fattn-rows.cu
+@@ -0,0 +1,368 @@
++#include "common.cuh"
++#include "fattn-rows.cuh"
++
++#include <algorithm>
++
++// FLASH_ATTN_EXT with kv_rows for GPUs without the Turing MMA kernel (Volta): every (slice, K/V head, query)
++// attends to its own short list of cache rows. The MMA kernel reads kv_rows only on Turing and newer, and with one
++// query per slice and GQA 8 it would be an 8 column instance, which Volta does not have.
++//
++// The work is bound by reading the listed K and V rows, not by arithmetic (a row is D FP16 values for up to 8
++// heads), so there are no tensor cores here: a warp reads one row with coalesced loads, lane l owns D/32 values
++// of it, and all sums are FP32.
++//
++// One CUDA block per (slice, K/V head, query, group of up to 8 Q heads, part of the list), 8 warps:
++//   1. scores: warp w takes the entries i = w, w+8, ... of its part; scale*K.Q + mask goes to a scratch row.
++//   2. max, exp and sum over the scratch row, 256 threads over its elements.
++//   3. warp w accumulates weight*V for its entries; the 8 partial sums are added up in shared memory, in order.
++// A block leaves the softmax of its part unnormalized (max, sum, weighted V sum); a second small kernel combines
++// the parts exactly. With few queries (single token decode) the list is split into many parts so that the GPU
++// is filled; with many queries (prefill) there is one part per query.
++// Scratch per block is (entries of the part)*8 + 16 + 8*D floats: it scales with the list length, not the cache.
++
++#if !defined(GGML_USE_MUSA)
++
++#define FATTN_ROWS_NWARPS 8
++#define FATTN_ROWS_G      8 // Q heads per block
++
++// floats of scratch per block: [chunk*G scores, then weights][G max][G sum][G*D weighted V sum]
++static __host__ __device__ int64_t fattn_rows_scratch_stride(const int chunk, const int D) {
++    return int64_t(chunk)*FATTN_ROWS_G + 2*FATTN_ROWS_G + FATTN_ROWS_G*D;
++}
++
++template <int D>
++__launch_bounds__(FATTN_ROWS_NWARPS*32, 2)
++static __global__ void flash_attn_ext_rows_f16(
++        const char * __restrict__ Q_ptr, const char * __restrict__ K_ptr, const char * __restrict__ V_ptr,
++        const half * __restrict__ mask_ptr, const int32_t * __restrict__ rows_ptr,
++        float * __restrict__ scratch_ptr,
++        const float scale, const int n_cols, const int gqa, const int n_head_kv, const int n_parts, const int chunk,
++        const int64_t q_nb1, const int64_t q_nb2, const int64_t q_nb3,
++        const int64_t k_nb1, const int64_t k_nb2, const int64_t v_nb1, const int64_t v_nb2,
++        const int64_t m_s1, const int64_t m_s3) {
++    ggml_cuda_pdl_sync();
++
++    constexpr int G   = FATTN_ROWS_G;
++    constexpr int DPL = D/32; // values per lane
++    static_assert(D % 32 == 0, "bad D");
++
++    const int tid  = threadIdx.x;
++    const int lane = tid % 32;
++    const int warp = tid / 32;
++
++    const int slice = blockIdx.x / n_head_kv;
++    const int hk    = blockIdx.x % n_head_kv;
++    const int j     = blockIdx.y;
++    const int part  = blockIdx.z % n_parts;
++    const int g0    = (blockIdx.z / n_parts)*G;
++    const int ng    = min(G, gqa - g0);
++    const int head0 = hk*gqa + g0;
++    const int c0    = part*chunk;
++    const int c1    = min(n_cols, c0 + chunk);
++
++    const int64_t iblock = (int64_t(blockIdx.z)*gridDim.y + blockIdx.y)*gridDim.x + blockIdx.x;
++
++    const half    * mask = mask_ptr + j*m_s1 + slice*m_s3;
++    const int32_t * rows = rows_ptr + int64_t(slice)*n_cols;
++
++    float * block_scratch = scratch_ptr + iblock*fattn_rows_scratch_stride(chunk, D);
++    float * sc            = block_scratch - int64_t(c0)*G;      // scores, indexed by list entry
++    float * part_out      = block_scratch + int64_t(chunk)*G;   // [G max][G sum][G*D]
++
++    __shared__ float s_red[FATTN_ROWS_NWARPS*32];
++    __shared__ float s_acc[G*D];
++
++    // this lane's slice of the Q heads
++    float q[G][DPL];
++#pragma unroll
++    for (int g = 0; g < G; ++g) {
++        const float * qg = (const float *) (Q_ptr + j*q_nb1 + int64_t(head0 + min(g, ng - 1))*q_nb2 + slice*q_nb3) + lane*DPL;
++#pragma unroll
++        for (int d = 0; d < DPL; ++d) {
++            q[g][d] = g < ng ? qg[d] : 0.0f;
++        }
++    }
++
++    // 1. scores
++    for (int i = c0 + warp; i < c1; i += FATTN_ROWS_NWARPS) {
++        const int   r = rows[i];
++        const float m = __half2float(mask[i]);
++
++        float sum[G];
++        if (r >= 0 && m > -INFINITY) {
++            const half * kr = (const half *) (K_ptr + int64_t(r)*k_nb1 + hk*k_nb2) + lane*DPL;
++            float kf[DPL];
++#pragma unroll
++            for (int d = 0; d < DPL; ++d) {
++                kf[d] = __half2float(kr[d]);
++            }
++#pragma unroll
++            for (int g = 0; g < G; ++g) {
++                float s = 0.0f;
++#pragma unroll
++                for (int d = 0; d < DPL; ++d) {
++                    s += q[g][d]*kf[d];
++                }
++                sum[g] = warp_reduce_sum(s)*scale + m;
++            }
++        } else {
++#pragma unroll
++            for (int g = 0; g < G; ++g) {
++                sum[g] = -INFINITY;
++            }
++        }
++
++        // lane g stores head g
++        float val = sum[0];
++#pragma unroll
++        for (int g = 1; g < G; ++g) {
++            val = lane == g ? sum[g] : val;
++        }
++        if (lane < G) {
++            sc[int64_t(i)*G + lane] = val;
++        }
++    }
++    __syncthreads();
++
++    // 2. softmax weights of the part in place. Thread t owns head t % G of the entries c0 + t/G, + 32, ...
++    {
++        const int g = tid % G;
++
++        float mx = -INFINITY;
++        for (int i = c0 + tid/G; i < c1; i += 32) {
++            mx = fmaxf(mx, sc[int64_t(i)*G + g]);
++        }
++        s_red[tid] = mx;
++        __syncthreads();
++#pragma unroll
++        for (int t = g; t < FATTN_ROWS_NWARPS*32; t += G) {
++            mx = fmaxf(mx, s_red[t]);
++        }
++        __syncthreads();
++
++        float sm = 0.0f;
++        for (int i = c0 + tid/G; i < c1; i += 32) {
++            const float s = sc[int64_t(i)*G + g];
++            const float w = s > -INFINITY ? expf(s - mx) : 0.0f;
++            sc[int64_t(i)*G + g] = w;
++            sm += w;
++        }
++        s_red[tid] = sm;
++        __syncthreads();
++        if (tid < G) {
++            float total = 0.0f;
++#pragma unroll
++            for (int t = tid; t < FATTN_ROWS_NWARPS*32; t += G) {
++                total += s_red[t];
++            }
++            part_out[tid]     = mx;
++            part_out[G + tid] = total;
++        }
++        for (int e = tid; e < G*D; e += FATTN_ROWS_NWARPS*32) {
++            s_acc[e] = 0.0f;
++        }
++        __syncthreads();
++    }
++
++    // 3. weighted sum of the V rows
++    float acc[G][DPL];
++#pragma unroll
++    for (int g = 0; g < G; ++g) {
++#pragma unroll
++        for (int d = 0; d < DPL; ++d) {
++            acc[g][d] = 0.0f;
++        }
++    }
++
++    for (int i = c0 + warp; i < c1; i += FATTN_ROWS_NWARPS) {
++        const int   r = rows[i];
++        const float m = __half2float(mask[i]);
++        if (r < 0 || !(m > -INFINITY)) {
++            continue;
++        }
++
++        const half * vr = (const half *) (V_ptr + int64_t(r)*v_nb1 + hk*v_nb2) + lane*DPL;
++        float vf[DPL];
++#pragma unroll
++        for (int d = 0; d < DPL; ++d) {
++            vf[d] = __half2float(vr[d]);
++        }
++#pragma unroll
++        for (int g = 0; g < G; ++g) {
++            const float w = sc[int64_t(i)*G + g];
++#pragma unroll
++            for (int d = 0; d < DPL; ++d) {
++                acc[g][d] += w*vf[d];
++            }
++        }
++    }
++
++    // the warps add their partial sums one after the other: a fixed order, so that results are reproducible
++    for (int w = 0; w < FATTN_ROWS_NWARPS; ++w) {
++        if (warp == w) {
++#pragma unroll
++            for (int g = 0; g < G; ++g) {
++#pragma unroll
++                for (int d = 0; d < DPL; ++d) {
++                    s_acc[g*D + lane*DPL + d] += acc[g][d];
++                }
++            }
++        }
++        __syncthreads();
++    }
++
++    for (int e = tid; e < G*D; e += FATTN_ROWS_NWARPS*32) {
++        part_out[2*G + e] = s_acc[e];
++    }
++}
++
++// combines the parts of a query: softmax over the union of their entries
++template <int D>
++__launch_bounds__(256, 1)
++static __global__ void flash_attn_ext_rows_combine(
++        const float * __restrict__ scratch_ptr, char * __restrict__ dst_ptr,
++        const int gqa, const int n_head_kv, const int n_parts, const int chunk,
++        const int64_t d_nb1, const int64_t d_nb2, const int64_t d_nb3) {
++    ggml_cuda_pdl_sync();
++
++    constexpr int G = FATTN_ROWS_G;
++
++    const int slice = blockIdx.x / n_head_kv;
++    const int hk    = blockIdx.x % n_head_kv;
++    const int j     = blockIdx.y;
++    const int g0    = blockIdx.z*G;
++    const int ng    = min(G, gqa - g0);
++    const int head0 = hk*gqa + g0;
++
++    const int64_t stride = fattn_rows_scratch_stride(chunk, D);
++
++    for (int e = threadIdx.x; e < ng*D; e += blockDim.x) {
++        const int g = e / D;
++
++        float mx = -INFINITY;
++        for (int p = 0; p < n_parts; ++p) {
++            const int64_t iblock = (int64_t(blockIdx.z*n_parts + p)*gridDim.y + blockIdx.y)*gridDim.x + blockIdx.x;
++            mx = fmaxf(mx, scratch_ptr[iblock*stride + int64_t(chunk)*G + g]);
++        }
++        float num = 0.0f;
++        float den = 0.0f;
++        for (int p = 0; p < n_parts; ++p) {
++            const int64_t iblock = (int64_t(blockIdx.z*n_parts + p)*gridDim.y + blockIdx.y)*gridDim.x + blockIdx.x;
++            const float * part_out = scratch_ptr + iblock*stride + int64_t(chunk)*G;
++            const float mp = part_out[g];
++            if (mp > -INFINITY) {
++                const float w = expf(mp - mx);
++                num += w*part_out[2*G + e];
++                den += w*part_out[G + g];
++            }
++        }
++        float * dst = (float *) (dst_ptr + int64_t(head0 + g)*d_nb1 + j*d_nb2 + slice*d_nb3);
++        dst[e % D] = den > 0.0f ? num/den : 0.0f;
++    }
++}
++
++bool ggml_cuda_flash_attn_ext_rows_supported(const ggml_tensor * dst) {
++    const ggml_tensor * Q       = dst->src[0];
++    const ggml_tensor * K       = dst->src[1];
++    const ggml_tensor * V       = dst->src[2];
++    const ggml_tensor * mask    = dst->src[3];
++    const ggml_tensor * sinks   = dst->src[4];
++    const ggml_tensor * kv_rows = dst->src[5];
++
++    if (kv_rows == nullptr || mask == nullptr || sinks != nullptr || ggml_flash_attn_ext_has_bias(dst)) {
++        return false;
++    }
++
++    float max_bias      = 0.0f;
++    float logit_softcap = 0.0f;
++    memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
++    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
++    if (max_bias != 0.0f || logit_softcap != 0.0f) {
++        return false;
++    }
++
++    if (Q->type != GGML_TYPE_F32 || K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16 || mask->type != GGML_TYPE_F16) {
++        return false;
++    }
++    if (K->ne[0] != V->ne[0] || (K->ne[0] != 64 && K->ne[0] != 128 && K->ne[0] != 256)) {
++        return false;
++    }
++    // the mask has no head dimension, one row per query
++    if (mask->ne[2] != 1 || mask->ne[1] != Q->ne[1] || mask->ne[3] != Q->ne[3]) {
++        return false;
++    }
++    return Q->nb[0] == sizeof(float) && K->nb[0] == sizeof(half) && V->nb[0] == sizeof(half) && dst->nb[0] == sizeof(float);
++}
++
++void ggml_cuda_flash_attn_ext_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * Q       = dst->src[0];
++    const ggml_tensor * K       = dst->src[1];
++    const ggml_tensor * V       = dst->src[2];
++    const ggml_tensor * mask    = dst->src[3];
++    const ggml_tensor * kv_rows = dst->src[5];
++
++    GGML_ASSERT(ggml_cuda_flash_attn_ext_rows_supported(dst));
++    GGML_ASSERT(ggml_is_contiguous(mask) && ggml_is_contiguous(kv_rows));
++
++    float scale = 1.0f;
++    memcpy(&scale, (const float *) dst->op_params + 0, sizeof(float));
++
++    const int n_cols    = kv_rows->ne[0];
++    const int n_head_kv = K->ne[2];
++    const int gqa       = Q->ne[2] / K->ne[2];
++    const int n_slices  = Q->ne[3];
++    const int nb        = Q->ne[1];
++    const int n_groups  = (gqa + FATTN_ROWS_G - 1) / FATTN_ROWS_G;
++    const int D         = K->ne[0];
++
++    // split the list when there are few queries: aim for a few hundred blocks, parts of at least 64 entries
++    const int64_t n_queries = int64_t(n_slices)*n_head_kv*nb*n_groups;
++    const int n_parts = (int) std::max<int64_t>(1, std::min<int64_t>(std::min<int64_t>(32, n_cols/64), 256/n_queries));
++    const int chunk   = (n_cols + n_parts - 1)/n_parts;
++
++    const dim3 block_dims(FATTN_ROWS_NWARPS*32, 1, 1);
++    const dim3 grid_dims(n_slices*n_head_kv, nb, n_groups*n_parts);
++    const dim3 grid_dims_combine(n_slices*n_head_kv, nb, n_groups);
++
++    const int64_t n_blocks = int64_t(grid_dims.x)*grid_dims.y*grid_dims.z;
++    ggml_cuda_pool_alloc<float> scratch(ctx.pool(), n_blocks*fattn_rows_scratch_stride(chunk, D));
++
++    const ggml_cuda_kernel_launch_params launch_params =
++        ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
++    const ggml_cuda_kernel_launch_params launch_params_combine =
++        ggml_cuda_kernel_launch_params(grid_dims_combine, dim3(256, 1, 1), 0, ctx.stream());
++
++#define FATTN_ROWS_LAUNCH(D_)                                                                                   \
++    ggml_cuda_kernel_launch(flash_attn_ext_rows_f16<D_>, launch_params,                                         \
++            (const char *) Q->data, (const char *) K->data, (const char *) V->data,                             \
++            (const half *) mask->data, (const int32_t *) kv_rows->data, scratch.get(),                          \
++            scale, n_cols, gqa, n_head_kv, n_parts, chunk,                                                      \
++            (int64_t) Q->nb[1], (int64_t) Q->nb[2], (int64_t) Q->nb[3],                                         \
++            (int64_t) K->nb[1], (int64_t) K->nb[2], (int64_t) V->nb[1], (int64_t) V->nb[2],                     \
++            (int64_t) (mask->nb[1]/sizeof(half)), (int64_t) (mask->nb[3]/sizeof(half)));                        \
++    ggml_cuda_kernel_launch(flash_attn_ext_rows_combine<D_>, launch_params_combine,                             \
++            (const float *) scratch.get(), (char *) dst->data, gqa, n_head_kv, n_parts, chunk,                  \
++            (int64_t) dst->nb[1], (int64_t) dst->nb[2], (int64_t) dst->nb[3])
++
++    switch (D) {
++        case  64: FATTN_ROWS_LAUNCH( 64); break;
++        case 128: FATTN_ROWS_LAUNCH(128); break;
++        case 256: FATTN_ROWS_LAUNCH(256); break;
++        default:  GGML_ABORT("fatal error");
++    }
++#undef FATTN_ROWS_LAUNCH
++}
++
++#else
++
++bool ggml_cuda_flash_attn_ext_rows_supported(const ggml_tensor * dst) {
++    GGML_UNUSED(dst);
++    return false;
++}
++
++void ggml_cuda_flash_attn_ext_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    GGML_UNUSED_VARS(ctx, dst);
++    GGML_ABORT("fatal error");
++}
++
++#endif // !defined(GGML_USE_MUSA)
+diff --git a/ggml/src/ggml-cuda/fattn-rows.cuh b/ggml/src/ggml-cuda/fattn-rows.cuh
+new file mode 100644
+index 0000000..f5e3be4
+--- /dev/null
++++ b/ggml/src/ggml-cuda/fattn-rows.cuh
+@@ -0,0 +1,6 @@
++#include "common.cuh"
++
++// FLASH_ATTN_EXT with kv_rows on GPUs without the Turing MMA kernel, see fattn-rows.cu
++bool ggml_cuda_flash_attn_ext_rows_supported(const ggml_tensor * dst);
++
++void ggml_cuda_flash_attn_ext_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index f19ed62..e7421ce 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -1,6 +1,7 @@
+ #include "common.cuh"
+ #include "fattn-common.cuh"
+ #include "fattn-mma-f16.cuh"
++#include "fattn-rows.cuh"
+ #include "fattn-tile.cuh"
+ #include "fattn-vec.cuh"
+ #include "fattn.cuh"
+@@ -621,6 +622,7 @@ enum best_fattn_kernel {
+     BEST_FATTN_KERNEL_TILE    = 200,
+     BEST_FATTN_KERNEL_VEC     = 100,
+     BEST_FATTN_KERNEL_MMA_F16 = 400,
++    BEST_FATTN_KERNEL_ROWS    = 500,
+ };
+ 
+ // K/V types for which there is a vector kernel template instance, other kernels convert these to f16:
+@@ -685,6 +687,11 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+ 
+     const int cc = ggml_cuda_info().devices[device].cc;
+ 
++    // kv_rows without the Turing MMA kernel (Volta): one block per query reads its own row list
++    if (kv_rows && GGML_CUDA_CC_IS_NVIDIA(cc) && !turing_mma_available(cc) && ggml_cuda_flash_attn_ext_rows_supported(dst)) {
++        return BEST_FATTN_KERNEL_ROWS;
++    }
++
+     switch (K->ne[0]) {
+         case  40:
+         case  64:
+@@ -909,6 +916,7 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
+             need_f16_K = K->type == GGML_TYPE_F32 || f16_fallback;
+             need_f16_V = V->type == GGML_TYPE_F32 || f16_fallback;
+         } break;
++        case BEST_FATTN_KERNEL_ROWS:
+         case BEST_FATTN_KERNEL_NONE:
+             break;
+     }
+@@ -933,6 +941,9 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+         case BEST_FATTN_KERNEL_MMA_F16:
+             ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
+             break;
++        case BEST_FATTN_KERNEL_ROWS:
++            ggml_cuda_flash_attn_ext_rows(ctx, dst);
++            break;
+     }
+ }
+ 
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index ee481f5..a79c068 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -15369,6 +15369,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+ 
+     // flash attention over a list of K/V rows per slice (unified KV cache)
+     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 1, 1000, 257, 3, 2, GGML_TYPE_F16, true));
++    // one query per slice with its own list, the shape of a prefill ubatch and of a decode step of top-k sparse attention
++    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 131072, 2304, 1, 512));
++    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 131072, 2304, 1, 1));
++    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 4, 20000, 600, 1, 37, GGML_TYPE_F16, true));
+     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(64, 2, 1, 1000, 257, 256, 2, GGML_TYPE_F16, true));
+     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 1, 1000, 256, 8, 2, GGML_TYPE_BF16));
+     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 1, 1000, 256, 256, 2, GGML_TYPE_BF16));
+-- 
+2.53.0
+

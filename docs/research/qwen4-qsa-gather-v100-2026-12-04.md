@@ -1,6 +1,8 @@
 # Qwen4-35B-A3B long-context prefill on the home box: QSA by gather (2026-12-04)
 
 First run on the home box. Patch: `third_party/patches/0009-qwen4exp-QSA-attention-over-the-gathered-selection.patch`.
+Later the same day: patches 0010 (a row-list attention kernel for Volta) and 0011, section 6. They supersede
+0009 as the fast path; 0011 applies on top of 0009 and 0010.
 
 **This patch is not like 0001–0008.** It is a model-graph change (`src/models/qwen4exp.cpp`, `models.h`), not an
 sm_70 kernel, and it applies to llama.cpp **`fb8774a`** (2026-12-04), not to the base of 0001–0008
@@ -109,3 +111,85 @@ gemm that never reaches the tensor cores. A fused kernel that reads the selected
 products with `mma.m8n8k4` is the candidate for this repo. Not designed, not measured.
 
 The four cards are never busy together (layer split is a pipeline): ≈ 440 W of a possible 1000 W.
+
+## 6. Row-list kernel for Volta (same day, later): patches 0010 and 0011
+
+Section 5 proposed a fused kernel for the selected rows. Before writing one: llama.cpp already has the operation,
+`ggml_flash_attn_ext_rows` (each q slice attends to its own list of K/V rows), but in the CUDA backend "only the
+MMA and vec kernels read K/V through kv_rows", and the dispatch requires `turing_mma_available`. On sm_70 the op is
+unsupported and the scheduler runs it on the CPU. `test-backend-ops -o FLASH_ATTN_EXT -b CUDA0` on a V100 at
+`fb8774a`: all 110 `kv_rows` cases are "not supported". Even with the gate lifted, one query per slice with
+GQA 8 would be an 8 column MMA instance, which Volta does not have.
+
+**0010** adds `ggml/src/ggml-cuda/fattn-rows.cu` for that case on GPUs without the Turing MMA kernel:
+F16 K/V, D = 64/128/256, mask without a head dimension, no sinks, bias or softcap.
+
+- One block per (slice, K/V head, query, group of ≤ 8 Q heads, part of the list), 8 warps. A warp reads one
+  listed row with coalesced loads, lane l owns D/32 values; scores, weights and the V sum are FP32.
+- **No tensor cores, on purpose.** Per query the arithmetic is 2 × n_sel × D × 8 FMAs against reading
+  2 × n_sel × D FP16 values per K/V head; the kernel is bound by the row reads. Whether an `m8n8k4` version
+  would be faster was not measured.
+- A block leaves its part of the softmax unnormalized (max, sum, weighted V sum) and a second small kernel
+  combines the parts exactly. Few queries (single-token decode: 2) → up to 32 parts so the GPU is filled;
+  prefill → 1 part. Without the split, decode at 42k tokens was 40.7 tokens/s (upstream 53.7); with it 53.6.
+- The 8 warps add their V sums in a fixed order (an `atomicAdd` version was replaced).
+- **It writes scores to global scratch**: n_sel × 8 floats per block (the list length, not N × N). This is the
+  two-pass alternative to rescaling an online softmax per row; an online version was not tried.
+- Static report, CUDA 12.4 `--ptxas-options=-v`, sm_70 (compiled outside the CMake build with `-O3
+  -use_fast_math`, so without the build's FA defines): `flash_attn_ext_rows_f16<256>` 117 registers, 9216 B
+  smem, 0 B spill; `<128>` 84 registers, 5120 B, 0 spill; `<64>` 62 registers, 3072 B, 0 spill;
+  `flash_attn_ext_rows_combine` 46 registers, 0 spill.
+
+Correctness, V100, against the CPU backend: `test-backend-ops -o FLASH_ATTN_EXT -b CUDA0` 4499 → 4550 OK,
+0 failures. 51 `kv_rows` cases now run: the 48 existing ones this kernel accepts plus 3 added in the patch
+(512 slices × 1 query × 2304 rows over 131 072 cells; the same with 1 slice; D = 128, GQA 4, 37 slices with an
+empty slice). 62 stay unsupported (BF16/Q8_0 K/V, D = 96/512).
+
+**0011** routes the QSA layers of Qwen4 through the op with `LLAMA_QSA_GATHER=2`: every token is its own slice,
+dead slots become padding (row −1, −inf mask), the list is padded to a multiple of 256.
+
+`llama-bench`, 4× V100, tokens/s:
+
+| prompt | upstream | mode 1 (0009, plain ops) | mode 2 (0010 + 0011) |
+| --- | --- | --- | --- |
+| 512 | 2072 | not run | 1974 |
+| 4 096 | 3462 | not run | 2624 |
+| 16 384 | 2245 | 1493 | 2749 |
+| 131 072 | 563 | 1531 | 2565 |
+| tg128, short context | 75 | not run | 69 |
+
+`llama-server -c 1048576`, mode 2: 2448 tokens/s at 21k, 2225 at 426k (192 s), 1822 at 958k (526 s; mode 1:
+776 s). Decode at depth: 53.6 at 42k, 51.3 at 101k (upstream 53.7 / 47.7), 49.9 at 426k, 39.0 at 958k.
+Retrieval (section 3) 3 of 3 with paths at 21k, 426k and 958k.
+
+`nvprof`, mode 2, 131 072 tokens: 86 s of GPU time (upstream 507 s, mode 1 156 s).
+
+| kernel | share |
+| --- | --- |
+| `mul_mat_q<Q8_0, 16>` (MoE; dp4a on Volta) | 24.0 % |
+| `flash_attn_ext_rows_f16<256>` (4.7 ms per call) | 14.0 % |
+| memcpy HtoD (not identified) | 10.4 % |
+| `gated_delta_net_cuda` | 4.2 % |
+
+**Open problems.**
+
+1. Below about 10k tokens and for decode on a short context upstream is faster (table). The cost is the
+   small ops that build the selection (`get_rows`, casts, concat, per QSA layer), not the kernel.
+2. Modes 1 and 2 are not reproducible from run to run; upstream is bit-identical. Same 101 385-token prompt,
+   greedy, first-token log-probability: upstream −0.2214 twice; mode 1 −0.2299, −0.2333; mode 2 −0.219, −0.194,
+   −0.256 (with `atomicAdd`), −0.2203, −0.2719 (fixed order). The second token flips between two candidates about
+   0.3 apart. Fixing the summation order in the kernel did not remove it. Suspected: `ggml_top_k` returns the
+   selection unordered, so the list order changes between runs, and the discrete top-k selection of later layers
+   amplifies rounding. Not confirmed. The kernel itself matches the CPU reference at the model shape (above).
+3. Switching by depth is still unexplained (section 3).
+
+**0001–0008 against `fb8774a`** (checked in the source and by running the suite):
+
+- 0001: the Volta small-batch abort no longer reproduces; the upstream FLASH_ATTN_EXT suite passes on the V100.
+- 0003: upstream. PR #27997 merged 2026-11-11; `ggml_cuda_fattn_mma_get_config_volta` has D = 256 rows for
+  32 and 64 columns.
+- 0008: not upstream. `mmq-few` is Ampere and newer (`ggml_cuda_mmq_few_min_ncols` returns 0 without
+  `ampere_mma_available`). Quantized matmul is now the largest term here, at prefill batch sizes that 0008
+  does not cover.
+- 0002, 0004–0007: not checked one by one. The code around them changed (rows-only F16 conversion, new vec
+  dispatch); each needs re-measuring.
