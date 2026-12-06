@@ -1,0 +1,408 @@
+From 24c84c2178b724a966e9ea0438e87de29b0ada2d Mon Sep 17 00:00:00 2001
+From: Frostbite1536 <125112776+Frostbite1536@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 22:39:38 -0600
+Subject: [PATCH] qwen4exp: QSA pool mask as one range per token
+ (LLAMA_QSA_POOL_RANGE=1), ggml_lightning_indexer_range
+
+The k-pool indexer of QSA masks its scores with an F16 tensor [n_pool, n_tokens] that is filled on the host
+and copied to every device for each ubatch: 2*n_pool bytes per token, 490 MB at 958K cached tokens with
+1024-token ubatches, to each of 4 devices. Each row of it is -inf except for one run of zeros (the pools of the
+token's sequence that end before the token), so two bounds per token say the same.
+
+ggml_lightning_indexer_range() takes those bounds as an I32 tensor [2, n_tokens] in place of the mask (src[3] of
+GGML_OP_LIGHTNING_INDEXER); implemented for the CPU and CUDA backends, other backends do not know the form.
+With LLAMA_QSA_POOL_RANGE=1 qwen4exp builds its pool mask that way. Off by default. The scores are the same
+values (score + 0 or -inf).
+
+4x V100, llama-server -c 1048576 -ub 1024, 958K-token prompt: 4350 -> 5020 tokens/s (2928 -> 4113 over the last
+100K), 2 GB less memory per device.
+---
+ ggml/include/ggml.h                     | 10 +++++
+ ggml/src/ggml-cpu/ops.cpp               | 11 ++++-
+ ggml/src/ggml-cuda/lightning-indexer.cu | 36 ++++++++++++----
+ ggml/src/ggml.c                         | 34 +++++++++++++++
+ src/llama-memory-hybrid-idx.cpp         | 18 +++++---
+ src/models/qwen4exp.cpp                 | 13 ++++--
+ tests/test-backend-ops.cpp              | 57 +++++++++++++++++++++++++
+ 7 files changed, 160 insertions(+), 19 deletions(-)
+
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index a223d69..19147c3 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -2528,6 +2528,16 @@ extern "C" {
+             struct ggml_tensor  * weights,
+             struct ggml_tensor  * mask);
+ 
++    // the same with the mask given as one range of visible keys per token:
++    // range: [2, n_batch, 1, ne33] !! i32 !! key i gets the score if range[0] <= i < range[1], else -inf
++    // (src[3] of the op is then this I32 tensor instead of the F16 mask)
++    GGML_API struct ggml_tensor * ggml_lightning_indexer_range(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * q,
++            struct ggml_tensor  * k,
++            struct ggml_tensor  * weights,
++            struct ggml_tensor  * range);
++
+     // DeepSeek V4 hyper-connections (ref. https://arxiv.org/pdf/2512.24880)
+     // In short these operations are replacements for the original residual connection (x = transformer(x) + x)
+     // using a richer representation through streams.
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index d960e94..3ec9f8b 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -12730,7 +12730,9 @@ void ggml_compute_forward_lightning_indexer(
+     GGML_ASSERT(dst->type  == GGML_TYPE_F32);
+     GGML_ASSERT(   q->type == GGML_TYPE_F32);
+     GGML_ASSERT(   w->type == GGML_TYPE_F32);
+-    GGML_ASSERT(   m->type == GGML_TYPE_F16);
++    // I32 [2, n_tokens]: one range of visible keys per token instead of the mask, see ggml_lightning_indexer_range
++    const bool m_range = m->type == GGML_TYPE_I32;
++    GGML_ASSERT(   m->type == GGML_TYPE_F16 || (m_range && m->ne[0] == 2));
+ 
+     GGML_TENSOR_LOCALS(int64_t, neq,  q, ne)
+     GGML_TENSOR_LOCALS(size_t,  nbq,  q, nb)
+@@ -12794,7 +12796,12 @@ void ggml_compute_forward_lightning_indexer(
+                     score += MAX(qk, 0.0f) * w_row[h];
+                 }
+                 // apply mask
+-                dst_row[ik] = score + GGML_CPU_FP16_TO_FP32(m_row[ik]);
++                if (m_range) {
++                    const int32_t * r_row = (const int32_t *) m_row;
++                    dst_row[ik] = ik >= r_row[0] && ik < r_row[1] ? score : -INFINITY;
++                } else {
++                    dst_row[ik] = score + GGML_CPU_FP16_TO_FP32(m_row[ik]);
++                }
+             }
+         }
+     }
+diff --git a/ggml/src/ggml-cuda/lightning-indexer.cu b/ggml/src/ggml-cuda/lightning-indexer.cu
+index b5a5b14..bb2661e 100644
+--- a/ggml/src/ggml-cuda/lightning-indexer.cu
++++ b/ggml/src/ggml-cuda/lightning-indexer.cu
+@@ -15,6 +15,19 @@
+ #define LIGHTNING_INDEXER_TILE_HEADS_PER_PASS 4
+ #endif
+ 
++// The mask of key i_kv for one token: m_base is its row of the F16 mask or, with m_range, its two I32 bounds
++// [first visible key, one past the last], see ggml_lightning_indexer_range.
++static __device__ __forceinline__ int2 lightning_indexer_range(const half * m_base, const bool m_range) {
++    return m_range ? *(const int2 *) m_base : make_int2(0, 0);
++}
++
++static __device__ __forceinline__ float lightning_indexer_masked(const float score, const half * m_base, const int i_kv, const bool m_range, const int2 range) {
++    if (m_range) {
++        return i_kv >= range.x && i_kv < range.y ? score : -INFINITY;
++    }
++    return score + __half2float(m_base[i_kv]);
++}
++
+ 
+ template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K>
+ static __global__ void lightning_indexer_kernel_mma(
+@@ -25,7 +38,7 @@ static __global__ void lightning_indexer_kernel_mma(
+         size_t nbk1, size_t nbk2, size_t nbk3,
+         size_t nbw1, size_t nbw2, size_t nbw3,
+         size_t nbm1, size_t nbm2, size_t nbm3,
+-        int64_t nem3
++        int64_t nem3, const bool m_range
+     ) {
+     constexpr int MMA_DIM = 16;
+     constexpr int WAVE_SIZE = ggml_cuda_get_physical_warp_size();
+@@ -177,7 +190,7 @@ static __global__ void lightning_indexer_kernel_mma(
+         if (i_kv < n_kv) {
+             const half  * m_base   = (const half *) ((const char *) M + i_batch*nbm1 + (i_stream%nem3)*nbm3);
+             float       * dst_base = (float *) ((char *) dst + i_batch*nb1 + i_stream*nb3);
+-            dst_base[i_kv] = score_shared[i_kv_local] + __half2float(m_base[i_kv]);
++            dst_base[i_kv] = lightning_indexer_masked(score_shared[i_kv_local], m_base, i_kv, m_range, lightning_indexer_range(m_base, m_range));
+         }
+     }
+ }
+@@ -195,7 +208,7 @@ static __global__ void lightning_indexer_kernel_vec(
+         size_t nbk1, size_t nbk2, size_t nbk3,
+         size_t nbw1, size_t nbw2, size_t nbw3,
+         size_t nbm1, size_t nbm2, size_t nbm3,
+-        int64_t nem3
++        int64_t nem3, const bool m_range
+     ) {
+ 
+     constexpr int K_VECS_PER_WARP = K_VECS_PER_BLOCK / WARPS_PER_BLOCK;
+@@ -323,7 +336,7 @@ static __global__ void lightning_indexer_kernel_vec(
+         if (i_kv < n_kv) {
+             const half * m_base = (const half *) ((const char *) M + i_batch*nbm1 + (i_stream%nem3)*nbm3);
+             float * dst_base = (float *) ((char *) dst + i_batch*nb1 + i_stream*nb3);
+-            dst_base[i_kv] = dst_shared[tid] + __half2float(m_base[i_kv]);
++            dst_base[i_kv] = lightning_indexer_masked(dst_shared[tid], m_base, i_kv, m_range, lightning_indexer_range(m_base, m_range));
+         }
+     }
+ }
+@@ -341,7 +354,7 @@ static __global__ void lightning_indexer_kernel_tile(
+         size_t nbk1, size_t nbk2, size_t nbk3,
+         size_t nbw1, size_t nbw2, size_t nbw3,
+         size_t nbm1, size_t nbm2, size_t nbm3,
+-        int64_t nem3
++        int64_t nem3, const bool m_range
+     ) {
+ 
+     constexpr int THREADS_PER_BLOCK = WARPS_PER_BLOCK * WARP_SIZE;
+@@ -476,12 +489,13 @@ static __global__ void lightning_indexer_kernel_tile(
+ 
+     const half * m_base = (const half *) ((const char *) M + i_batch*nbm1 + (i_stream%nem3)*nbm3);
+     float * dst_base = (float *) ((char *) dst + i_batch*nb1 + i_stream*nb3);
++    const int2 range = lightning_indexer_range(m_base, m_range);
+ 
+ #pragma unroll
+     for (int j = 0; j < KEYS_PER_THREAD; ++j) {
+         const int i_kv = start_kv + kl + j*KEY_LANES;
+         if (i_kv < n_kv) {
+-            dst_base[i_kv] = score[j] + __half2float(m_base[i_kv]);
++            dst_base[i_kv] = lightning_indexer_masked(score[j], m_base, i_kv, m_range, range);
+         }
+     }
+ }
+@@ -497,7 +511,7 @@ static __global__ void lightning_indexer_kernel_tile(
+             nbk1, nbk2, nbk3,                                                               \
+             nbw1, nbw2, nbw3,                                                               \
+             nbm1, nbm2, nbm3,                                                               \
+-            nem3                                                                            \
++            nem3, m_range                                                                   \
+         );                                                                                  \
+     } else
+ 
+@@ -510,7 +524,9 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor *
+     GGML_ASSERT(dst->type == GGML_TYPE_F32);
+     GGML_ASSERT(  q->type == GGML_TYPE_F32);
+     GGML_ASSERT(  w->type == GGML_TYPE_F32);
+-    GGML_ASSERT(  m->type == GGML_TYPE_F16);
++    // I32 [2, n_batch]: one range of visible keys per token instead of the mask
++    const bool m_range = m->type == GGML_TYPE_I32;
++    GGML_ASSERT(  m->type == GGML_TYPE_F16 || (m_range && m->ne[0] == 2));
+ 
+     GGML_TENSOR_LOCALS(int64_t, neq,  q, ne)
+     GGML_TENSOR_LOCALS(size_t,  nbq,  q, nb)
+@@ -724,6 +740,10 @@ bool ggml_cuda_lightning_indexer_supported(int device, const ggml_tensor * dst)
+         return false;
+     }
+ 
++    if (m->type != GGML_TYPE_F16 && !(m->type == GGML_TYPE_I32 && nem0 == 2 && nbm0 == sizeof(int32_t) && nbm1 == 2*sizeof(int32_t))) {
++        return false;
++    }
++
+     if (neq1 != 64 && neq1 != 32 && neq1 != 16 && neq1 != 4) {
+         return false;
+     }
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index dff1f31..7931da3 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -6680,6 +6680,40 @@ struct ggml_tensor * ggml_lightning_indexer(
+     return result;
+ }
+ 
++struct ggml_tensor * ggml_lightning_indexer_range(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * q,
++        struct ggml_tensor  * k,
++        struct ggml_tensor  * weights,
++        struct ggml_tensor  * range) {
++
++    GGML_ASSERT(       q->type == GGML_TYPE_F32);
++    GGML_ASSERT( weights->type == GGML_TYPE_F32);
++    GGML_ASSERT(   range->type == GGML_TYPE_I32);
++    GGML_ASSERT(      q->ne[0] == k->ne[0]);
++    GGML_ASSERT(  range->ne[0] == 2);
++    GGML_ASSERT(      q->ne[1] == weights->ne[0]);
++    GGML_ASSERT(      k->ne[1] == 1);
++    GGML_ASSERT(  range->ne[1] == q->ne[2]);
++    GGML_ASSERT(      q->ne[2] == weights->ne[1]);
++    GGML_ASSERT(weights->ne[2] == 1);
++    GGML_ASSERT(  range->ne[2] == 1);
++    GGML_ASSERT(      q->ne[3] == k->ne[3]);
++    GGML_ASSERT(      k->ne[3] == weights->ne[3]);
++    GGML_ASSERT(weights->ne[3] % range->ne[3] == 0);
++
++    int64_t ne[4] = { k->ne[2], q->ne[2], 1, q->ne[3] };
++    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
++
++    result->op   = GGML_OP_LIGHTNING_INDEXER;
++    result->src[0] = q;
++    result->src[1] = k;
++    result->src[2] = weights;
++    result->src[3] = range;
++
++    return result;
++}
++
+ // ggml_dsv4_hc_comb
+ 
+ struct ggml_tensor * ggml_dsv4_hc_comb(
+diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
+index 3866d59..2e3e2e5 100644
+--- a/src/llama-memory-hybrid-idx.cpp
++++ b/src/llama-memory-hybrid-idx.cpp
+@@ -772,7 +772,9 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
+ 
+     GGML_ASSERT(n_pool == kpool_pad(st.n_pool_ub));
+     GGML_ASSERT(st.is_new.size() == st.n_pool_real);
+-    GGML_ASSERT(pool_mask->ne[0] == (int64_t) n_pool && pool_mask->ne[1] == (int64_t) n_tokens);
++    // I32 [2, n_tokens]: the visible pools of a token as one range instead of a mask row, see ggml_lightning_indexer_range
++    const bool pool_range = pool_mask->type == GGML_TYPE_I32;
++    GGML_ASSERT(pool_mask->ne[0] == (pool_range ? 2 : (int64_t) n_pool) && pool_mask->ne[1] == (int64_t) n_tokens);
+     GGML_ASSERT(tail_idxs->ne[0] == (int64_t) kpool - 1 && tail_idxs->ne[1] == (int64_t) n_tokens);
+     GGML_ASSERT(pool_idxs->ne[0] == (int64_t) kpool && pool_idxs->ne[1] == (int64_t) n_pool);
+     GGML_ASSERT(ggml_backend_buffer_is_host(new_pool_idxs->buffer));
+@@ -944,14 +946,18 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
+             const llama_seq_id s = ubatch->seq_id[i][0];
+             const llama_pos    p = ubatch->pos[i];
+ 
+-            T * row = data + (size_t) i*n_pool;
+-            std::fill(row, row + n_pool, drop);
+-
+             const uint32_t p0 = seq_pool_start[s];
+             const uint32_t p1 = p0 + (uint32_t) lay.seqs[s].pools.size();
+             const uint32_t nv = by_order ? std::min(p1 - p0, (uint32_t) ((rank[i] + 1)/kpool)) :
+                 (uint32_t) (std::upper_bound(pool_end.begin() + p0, pool_end.begin() + p1, p) - (pool_end.begin() + p0));
+-            std::fill(row + p0, row + p0 + nv, keep);
++            if (pool_range) {
++                ((int32_t *) pool_mask->data)[2*(size_t) i + 0] = (int32_t) p0;
++                ((int32_t *) pool_mask->data)[2*(size_t) i + 1] = (int32_t) (p0 + nv);
++            } else {
++                T * row = data + (size_t) i*n_pool;
++                std::fill(row, row + n_pool, drop);
++                std::fill(row + p0, row + p0 + nv, keep);
++            }
+ 
+             // Finite visible pools occupy the first min(nv, n_top) ranked slots.
+             if (gm != nullptr) {
+@@ -962,7 +968,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
+             }
+         }
+     };
+-    if (pool_mask->type == GGML_TYPE_F16) {
++    if (pool_mask->type == GGML_TYPE_F16 || pool_range) {
+         fill_mask((ggml_fp16_t *) pool_mask->data);
+     } else {
+         fill_mask((float *) pool_mask->data);
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 882cf34..5352b34 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -760,7 +760,7 @@ public:
+     ggml_tensor * k_idxs        = nullptr; // I64 [n_tokens]
+     ggml_tensor * pool_cells    = nullptr; // I32 [n_pool]         cell caching each block's pooled key
+     ggml_tensor * pool_idxs     = nullptr; // I32 [kpool, n_pool]  member cells per block, n_kv sentinel for the padded blocks
+-    ggml_tensor * pool_mask     = nullptr; // F16 [n_pool, n_tokens]
++    ggml_tensor * pool_mask     = nullptr; // F16 [n_pool, n_tokens], or I32 [2, n_tokens] (LLAMA_QSA_POOL_RANGE)
+     ggml_tensor * tail_idxs     = nullptr; // I32 [kpool - 1, n_tokens]
+     ggml_tensor * new_pool_idxs = nullptr; // I32 [kpool, n_new]   members of the blocks to re-pool this ubatch
+     ggml_tensor * new_pool_flat = nullptr; // I32 [kpool*n_new]    view of new_pool_idxs, shared by the QSA layers
+@@ -786,7 +786,12 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
+     inp->k_idxs     = mctx_idx->build_input_k_idxs(ctx0, ubatch);
+     inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
+     inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
+-    inp->pool_mask  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
++    // LLAMA_QSA_POOL_RANGE=1: the visible pools of a token as two bounds instead of a mask row. The mask is
++    // 2*n_pool bytes per token of the ubatch, filled on the host and copied to every device for each ubatch
++    // (490 MB at 958K cached tokens and 1024-token ubatches).
++    static const bool qsa_pool_range = getenv("LLAMA_QSA_POOL_RANGE") != nullptr && atoi(getenv("LLAMA_QSA_POOL_RANGE")) != 0;
++    inp->pool_mask  = qsa_pool_range ? ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 2, n_tokens) :
++                                       ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
+     inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
+     ggml_set_input(inp->pool_cells);
+     ggml_set_input(inp->pool_idxs);
+@@ -881,7 +886,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+     // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
+     // which is the lightning indexer with every head weight set to that scale
+     ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
+-    ggml_tensor * score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
++    ggml_tensor * score = inp_kpool->pool_mask->type == GGML_TYPE_I32 ?
++        ggml_lightning_indexer_range(ctx0, q, pooled, weights, inp_kpool->pool_mask) :
++        ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
+     cb(score, "indexer_score", il);
+ 
+     const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 3a297bd..ad8e343 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -11434,6 +11434,53 @@ struct test_lightning_indexer : public test_case {
+     }
+ };
+ 
++// GGML_OP_LIGHTNING_INDEXER with one range of visible keys per token instead of the mask
++struct test_lightning_indexer_range : public test_lightning_indexer {
++    using test_lightning_indexer::test_lightning_indexer;
++
++    std::string vars() override {
++        return test_lightning_indexer::vars() + ",range=1";
++    }
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hsk, nh, nb, ns);
++        ggml_set_name(q, "q");
++
++        ggml_tensor * k = ggml_new_tensor_4d(ctx, type_K, hsk, 1, kv, ns);
++        ggml_set_name(k, "k");
++
++        ggml_tensor * w = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, nh, nb, 1, ns);
++        ggml_set_name(w, "w");
++
++        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 2, nb, 1, nm);
++        ggml_set_name(m, "m");
++
++        ggml_tensor * out = ggml_lightning_indexer_range(ctx, q, k, w, m);
++        ggml_set_name(out, "out");
++
++        return out;
++    }
++
++    void initialize_tensors(ggml_context * ctx) override {
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
++            if (strcmp(t->name, "m") == 0) {
++                // every third token sees all keys, the others a range that can be empty or start after 0
++                std::default_random_engine rng(4321);
++                std::vector<int32_t> data(ggml_nelements(t));
++                for (size_t i = 0; i < data.size()/2; i++) {
++                    const int32_t a = (int32_t) (rng() % (kv + 1));
++                    const int32_t b = (int32_t) (rng() % (kv + 1));
++                    data[2*i + 0] = i % 3 == 0 ? 0  : (i % 3 == 1 ? 0 : std::min(a, b));
++                    data[2*i + 1] = i % 3 == 0 ? (int32_t) kv : std::max(a, b);
++                }
++                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
++            } else {
++                init_tensor_uniform(t);
++            }
++        }
++    }
++};
++
+ // GGML_OP_TOP_K_MASK
+ struct test_top_k_mask : public test_case {
+     const ggml_type type;
+@@ -15972,6 +16019,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         }
+     }
+ 
++    // the mask as one range of visible keys per token
++    for (ggml_type type_K : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q8_0}) {
++        test_cases.emplace_back(new test_lightning_indexer_range(128,  4, 1088, 1024, 1, 1, type_K));
++        test_cases.emplace_back(new test_lightning_indexer_range(128,  4,  200,    5, 1, 1, type_K));
++        test_cases.emplace_back(new test_lightning_indexer_range(128,  4,  333,   67, 2, 2, type_K));
++        test_cases.emplace_back(new test_lightning_indexer_range(128, 16,  256,   33, 2, 1, type_K));
++        test_cases.emplace_back(new test_lightning_indexer_range(128, 64,  256,  128, 1, 1, type_K));
++    }
++
+     for (int kv : { 1, 7, 8, 63, 64, 65 }) {
+         for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1, GGML_TYPE_Q5_0, GGML_TYPE_Q4_1, GGML_TYPE_Q4_0}) {
+             test_cases.emplace_back(new test_lightning_indexer(128, 64, kv, 32, 4, 1, type_K));
+@@ -16031,6 +16087,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+ 
+     // Qwen3.8-Flash-Next pooled indexer prefill.
+     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_F32));
++    test_cases.emplace_back(new test_lightning_indexer_range(128, 4, 1088, 1024, 1, 1, GGML_TYPE_F32));
+     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_Q4_0));
+     // SWIGLU at a 27B-class FFN width, fused [gate|up] vs split operands
+     // note: same bytes either way, so a backend that indexes them differently shows it here
+-- 
+2.53.0
+

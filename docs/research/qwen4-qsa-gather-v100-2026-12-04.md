@@ -7,6 +7,7 @@ Later the same day: patches 0010 (a row-list attention kernel for Volta) and 001
 problems 1–3 of section 6.
 Same day, later: patch 0014 (stream rotation), section 8: the four cards were taking turns.
 Same day, evening: patch 0015 (MoE expert matmul on the FP16 tensor cores), section 9.
+Same day, night: patch 0016 (QSA pool mask as two bounds per token), section 10: why prefill slowed down with depth.
 
 **This patch is not like 0001–0008.** It is a model-graph change (`src/models/qwen4exp.cpp`, `models.h`), not an
 sm_70 kernel, and it applies to llama.cpp **`fb8774a`** (2026-12-04), not to the base of 0001–0008
@@ -419,9 +420,8 @@ bit-identical to the unbound runs. **Every table in this note was measured unbou
 server starts carry up to that much chance; comparisons within one start do not. The off / on table above holds:
 its 958K rows separate by group. The layer splits measured again on node 1, 2 runs each: `-ts 10,10,11,11` reads
 101K at 6095 / 6124, 426K at 5886 / 5900 and 958K at 4364 / 4367 tokens/s against 5916 / 5928, 5591 / 5589 and
-4277 / 4269 for `10,11,10,11`. Not explained: why host memory on the far node costs more the deeper the prompt
-(the copies between devices are direct with `GGML_CUDA_P2P`), and why the devices are only 60–70 % busy beyond
-500K on the near node.
+4277 / 4269 for `10,11,10,11`. Why host memory on the far node costs more the deeper the prompt, and why the devices
+were only 60–70 % busy beyond 500K on the near node: section 10.
 
 **Accuracy** (`bench/micro/mmid_acc.cpp`: the op against a double-precision product of the dequantized weights and
 the FP32 activations, model shapes, 256 tokens): NMSE of MMQ 2.9e-5 with normal activations and 1.3e-4 when 0.5 %
@@ -436,3 +436,50 @@ MUL_MAT 2845/2845, FLASH_ATTN_EXT 4549/4549, TOP_K 534/534, GET_ROWS 239/239 as 
 Not done: rows that are not a multiple of 32, K not a multiple of 128, other weight types (they stay on MMQ); the
 down shape reloads its activations for each row group although they would fit in shared memory; gate, up and down
 of a layer each sort the same ids. Not tested: more than one sequence, other models, other GPUs.
+
+## 10. Why prefill slowed down with depth: the pool mask, patch 0016 (2026-12-05)
+
+Measured with the server bound to the devices' NUMA node (section 9) and `-ts 10,10,11,11`.
+
+**What the timing showed.** With prints around the input copies and the compute calls of
+`ggml_backend_sched_compute_splits`, a 958K prefill: every GPU split starts each ubatch with a copy from host
+memory of one input tensor that grows with the context, 105 MB at 210K cached tokens, 14–17 ms per device. Summed
+over the four devices and the waits behind them: 100 ms of a 148 ms ubatch at 210K, 236 of 355 ms near 958K.
+
+**The tensor** is `pool_mask` of the k-pool indexer (`qwen4exp.cpp`, filled by `set_input_kpool` in
+`llama-memory-hybrid-idx.cpp`): F16 [n_pool, n_tokens], 0 where a pool of 4 cells is visible to a token and -inf
+elsewhere. 2 × n_pool × n_tokens bytes = 490 MB at 958K with 1024-token ubatches, written on the host and copied
+to every device for every ubatch. `GGML_OP_LIGHTNING_INDEXER` adds it to the scores. Each of its rows is -inf except
+for one run of zeros: the pools of the token's sequence that end before the token.
+
+**0016** adds `ggml_lightning_indexer_range()`: the same op with an I32 tensor [2, n_tokens] in place of the mask,
+key i keeps its score if range[0] ≤ i < range[1] and gets -inf otherwise (CPU and CUDA backends; the three CUDA
+kernels read the mask only when they store a score). With `LLAMA_QSA_POOL_RANGE=1` qwen4exp builds its pool mask in
+that form and `set_input_kpool` writes two bounds per token. Off by default: other backends do not know the form.
+
+`llama-server -c 1048576 -ub 1024 -ts 10,10,11,11`, 0012–0015 on, same binary without / with the switch, tokens/s:
+
+| prompt | off | on | |
+| --- | --- | --- | --- |
+| 22K | 4508 | 4508 | |
+| 101K | 6104, 6117 | 6126, 6141 | +0.4 % |
+| 426K | 5846 | 5957 | +2 % |
+| 958K | 4345, 4347 | 5025, 5034 | +16 % |
+
+Speed per 100K tokens of the 958K prompt (from the server log), off → on: 6581 → 6620 at 100K, 5073 → 5205 at
+500K, 3784 → 4593 at 700K, 2936 → 4113 at 900K. Memory per device after the 958K prompt 2.0–2.1 GB lower (19.0 /
+21.7 / 20.0 / 21.3 GB). The output is bit-identical with and without the switch and from run to run (greedy, 44K,
+60 tokens with log-probabilities): the op adds 0 or -inf as before. Retrieval 3 of 3 with paths in every run.
+
+Against upstream at 128K (563 tokens/s, section 3) the 101K figure is 10.9×; the 958K prompt, which read at 1822
+tokens/s with 0009–0011 alone, now reads at 5030.
+
+**Tests** (one V100, against the CPU backend): LIGHTNING_INDEXER 255/255 (240 before, 15 new cases of the range
+form over the tile, vector and 16/64-head paths and three key types), TOP_K 534/534, MUL_MAT_ID 1112/1112,
+FLASH_ATTN_EXT 4549/4549, GET_ROWS 239/239.
+
+**What is left at depth.** Over the last third of the 958K prompt the devices are 67–86 % busy (64–69 % before).
+The scheduler thread now waits in one place: the copy of the last device's first input waits for that device's
+ubatch i−4 (`GGML_SCHED_MAX_COPIES` = 4), i.e. the pipeline is full. The score tensor [n_pool, n_tokens] F32 per
+QSA layer (980 MB at 958K) and the top-k over it still grow with the context. No per-kernel profile of a deep
+ubatch was taken.
