@@ -6,6 +6,7 @@ Later the same day: patches 0010 (a row-list attention kernel for Volta) and 001
 2026-12-05: patches 0012 (switch by depth) and 0013 (sorted top-k output), section 7. They close open
 problems 1–3 of section 6.
 Same day, later: patch 0014 (stream rotation), section 8: the four cards were taking turns.
+Same day, evening: patch 0015 (MoE expert matmul on the FP16 tensor cores), section 9.
 
 **This patch is not like 0001–0008.** It is a model-graph change (`src/models/qwen4exp.cpp`, `models.h`), not an
 sm_70 kernel, and it applies to llama.cpp **`fb8774a`** (2026-12-04), not to the base of 0001–0008
@@ -342,3 +343,78 @@ The four cards now draw 639 W on average and 853 W at peak during a 426K prefill
 Not tested: other GPUs and drivers, the whole `test-backend-ops` suite with rotation, more than one sequence, a
 graph that uses the concurrent events. `nvprof` does not show the overlap: under the profiler the run is serial
 again (2573 tokens/s with N = 512).
+
+## 9. MoE expert matmul on the FP16 tensor cores: patch 0015 (2026-12-05)
+
+After 0014 the devices are 78–96 % busy and `mul_mat_q<Q8_0>` is 22 % of GPU time at `-ub 1024`: the three expert
+matrices per layer (`MUL_MAT_ID`; 256 experts, 8 per token, 512 × 2048 gate/up and 2048 × 512 down, Q8_0). On sm_70
+MMQ runs its dp4a path. The gate/up/GLU fusion is not used there (`fusion.cu` requires the Turing MMA layout), and
+upstream's few-row MMQ, which takes ids, is int8 MMA + `cp.async` (Ampere and newer).
+
+**0015** adds `ggml-cuda/mmq-volta-id.cu` and a routing branch, off unless `GGML_CUDA_MMQ_VOLTA_ID=N` (N = minimum
+(token, slot) pairs per expert on average). It follows 0008 (P-9) for the Q8_0 decode and the staging of rows
+through shared memory, and differs where the MoE form needs it:
+
+- tiles of up to 48 pairs of one expert from `mm_ids_helper`; the activations are converted once per call, not
+  gathered: a block copies its tile's tokens from their columns;
+- steps of 128 K values (136 bytes per row) with every load of the next step issued before the current step is
+  computed (34 + 12 registers per thread hold them);
+- one power-of-two scale per activation column, undone when the sums are stored (no per-step scale in the loop);
+- a block loops over row groups, so the 4-step rows of the down matrices still give blocks of 16 steps.
+
+One instance, 8 warps and 6 token tiles per block: 167 registers, 0 spill, 0 stack.
+
+**Tensor-core throughput** (`bench/micro/hmma.cu`, V100, FP32 accumulate): one warp issues an `m8n8k4` instruction
+every 8.7 cycles with 1, 2, 4 or 8 independent accumulators; 1 / 2 / 4 warps per SM give 13 / 27 / 54 T
+multiply-adds/s, 8 to 32 warps the same 54–56 (108–112 TFLOPS). So the rate is set per warp scheduler, not by
+dependency chains, and 4 warps per SM that do nothing else saturate it.
+
+**Per call** (`test-backend-ops perf`, ids uniform, µs, MMQ → 0015):
+
+| tokens | 512 × 2048 | 2048 × 512 |
+| --- | --- | --- |
+| 32 | 353 → 313 | 349 → 310 |
+| 64 | 479 → 404 | 484 → 405 |
+| 256 | 773 → 511 | 827 → 555 |
+| 1024 | 1185 → 662 | 1325 → 808 |
+
+Where the 650 µs of the kernel itself go at 1024 tokens (512 × 2048; development switches, not in the patch): the
+loads without any computation take 500 µs (285 MB of weights, and the activations once per row group), the
+computation without loads 390 µs, a loop with neither 50–75 µs. It is bound by memory traffic. The first version
+(256-value steps, 8 of 17 units loaded ahead) took 694 µs; a lane mapping without the division by 17 is not faster.
+
+**Real ids are skewed.** 400 calls of a 22K-token prefill: median 16 pairs per expert, 11 % of the experts unused
+in a call, 10 % above 78, maximum 750. Tiles of 64 or 96 pairs (1.10× and 0.99× the weight bytes instead of 1.23×)
+are not faster end to end (101K: 5857 / 5716 and 5677 / 5678 tokens/s against 5897 / 5756 for 48).
+
+**End to end**, `llama-server -c 1048576 -ub 1024 -ts 10,11,10,11`, 0012–0014 on, same binary without / with the
+switch, server restarted for each run, tokens/s:
+
+| prompt | off | on | |
+| --- | --- | --- | --- |
+| 22K | 3813, 3891 | 4156, 4191 | +8 % |
+| 44K | 4864, 4751 | 5297, 5374 | +11 % |
+| 101K | 5335, 5364 | 5810, 5919 | +10 % |
+| 426K | 5017 | 5348 | +7 %, one run each |
+| 958K | 3589, 3596; 4112 | 3738, 3743, 3749; 4277 | +4 % within each group |
+
+Decode speed, memory and power are unchanged. Retrieval 3 of 3 with paths in every run.
+
+**Two speeds at 958K.** The seven 958K runs fall into two groups about 14 % apart (five slow, two fast) with either
+setting; the four cards draw 564–599 W in the slow runs and 627–636 W in the fast ones. Cause not found. The 958K
+row of section 8 (3997) lies in the range of the fast group; a comparison of layer splits at that depth made the same day with
+two runs each is not reliable.
+
+**Accuracy** (`bench/micro/mmid_acc.cpp`: the op against a double-precision product of the dequantized weights and
+the FP32 activations, model shapes, 256 tokens): NMSE of MMQ 2.9e-5 with normal activations and 1.3e-4 when 0.5 %
+of the values are 30× larger; 0015 8.6e-8 to 8.7e-8 in all cases, also with column scales from 1e-3 to 1e3; the CPU
+backend 2.9e-5. So the output of a model changes: a greedy 44K run shares 3 of 60 tokens with the MMQ run before
+the texts diverge. Two runs with 0015 are identical in all 60 tokens and log-probabilities.
+
+**Tests** (one V100, against the CPU backend): MUL_MAT_ID 1112/1112 with the switch off, on, and on with
+`GGML_CUDA_STREAM_ROTATE=64` (1099 before, 13 new Q8_0 cases; the kernel ran 76 times in them, `nvprof`);
+MUL_MAT 2845/2845, FLASH_ATTN_EXT 4549/4549, TOP_K 534/534, GET_ROWS 239/239 as before.
+
+Not done: rows that are not a multiple of 32, K not a multiple of 128, other weight types (they stay on MMQ); the
+down shape reloads its activations for each row group although they would fit in shared memory; gate, up and down
+of a layer each sort the same ids. Not tested: more than one sequence, other models, other GPUs.

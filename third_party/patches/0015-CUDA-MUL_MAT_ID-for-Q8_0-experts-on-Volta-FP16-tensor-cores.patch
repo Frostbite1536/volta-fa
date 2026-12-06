@@ -1,0 +1,522 @@
+From b9ba99f1a9a797d4753ec606602f1dfd132c873b Mon Sep 17 00:00:00 2001
+From: Frostbite1536 <125112776+Frostbite1536@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 17:39:29 -0600
+Subject: [PATCH] CUDA: MUL_MAT_ID for Q8_0 experts on Volta FP16 tensor cores
+ (GGML_CUDA_MMQ_VOLTA_ID=N)
+
+New kernel ggml-cuda/mmq-volta-id.cu for MoE expert matmuls with Q8_0 weights on Volta (sm_70), which has
+FP16 tensor cores (mma.sync.m8n8k4) but no int8 ones, so MMQ runs its dp4a path there.
+
+mm_ids_helper sorts the (token, slot) pairs by expert as for MMQ, in tiles of up to 48 pairs. A block of 8
+warps takes one tile and 256 rows; per step of 128 K values each warp stages 136 bytes of its 32 rows in
+shared memory with coalesced loads and decodes them to FP16 fragments (d*q rounded once), the block stages
+the FP16 activations of the tile's tokens, and all loads of the next step are issued before the current
+step is computed. Activations are scaled per column by a power of two before the FP16 conversion, sums are
+FP32.
+
+Off by default. GGML_CUDA_MMQ_VOLTA_ID=N routes Q8_0 MUL_MAT_ID with F32 activations to it when there are
+at least N pairs per expert on average (rows a multiple of 32, K a multiple of 128, contiguous rows).
+
+V100, test-backend-ops perf, 256 experts, 8 per token, ids uniform, us per call (MMQ -> this):
+  512 x 2048:  32 tokens 353 -> 313, 256 tokens 773 -> 511, 1024 tokens 1185 -> 662
+  2048 x 512:  32 tokens 349 -> 310, 256 tokens 827 -> 555, 1024 tokens 1325 -> 808
+167 registers, no spill, no stack.
+---
+ ggml/src/ggml-cuda/ggml-cuda.cu     |  11 +
+ ggml/src/ggml-cuda/mmq-volta-id.cu  | 392 ++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/mmq-volta-id.cuh |   8 +
+ tests/test-backend-ops.cpp          |  21 ++
+ 4 files changed, 432 insertions(+)
+ create mode 100644 ggml/src/ggml-cuda/mmq-volta-id.cu
+ create mode 100644 ggml/src/ggml-cuda/mmq-volta-id.cuh
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 5ea99f7..818bb96 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -36,6 +36,7 @@
+ #include "ggml-cuda/mmf.cuh"
+ #include "ggml-cuda/mmq.cuh"
+ #include "ggml-cuda/mmq-few.cuh"
++#include "ggml-cuda/mmq-volta-id.cuh"
+ #include "ggml-cuda/mmvf.cuh"
+ #include "ggml-cuda/mmvq.cuh"
+ #include "ggml-cuda/norm.cuh"
+@@ -2319,6 +2320,10 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
+         }
+     }
+ 
++    if (ggml_cuda_should_use_mmq_volta_id(src0, src1, dst->src[2], dst, cc)) {
++        return false;
++    }
++
+     if (ggml_cuda_should_use_mmq_few(src0, src1, dst->src[2], dst, cc)) {
+         return false;
+     }
+@@ -2360,6 +2365,12 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+ 
+     // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
+     if ((src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) && dst->type == GGML_TYPE_F32) {
++        // Volta: Q8_0 experts with enough tokens per expert go to the FP16 tensor-core kernel
++        if (ggml_cuda_should_use_mmq_volta_id(src0, src1, ids, dst, cc)) {
++            ggml_cuda_mul_mat_q_volta_id(ctx, src0, src1, ids, dst);
++            return false;
++        }
++
+         // up to 24 tokens few-row MMQ is faster than MMQ, on DGX Spark also faster than MMVQ
+         const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, ids, dst, cc);
+ 
+diff --git a/ggml/src/ggml-cuda/mmq-volta-id.cu b/ggml/src/ggml-cuda/mmq-volta-id.cu
+new file mode 100644
+index 0000000..ea4a102
+--- /dev/null
++++ b/ggml/src/ggml-cuda/mmq-volta-id.cu
+@@ -0,0 +1,392 @@
++#include "mmq-volta-id.cuh"
++#include "mmid.cuh"
++
++#include <cstdlib>
++
++// MUL_MAT_ID (MoE experts) with Q8_0 weights and F32 activations on Volta, with FP16 tensor cores.
++//
++// mma.sync.m8n8k4 on Volta: one instruction multiplies 32 rows x 8 columns x 4 K. With A = 2 half2 per lane (lane l holds
++// 4 K values of row l) and B = 2 half2 per lane (lane l holds the same 4 K values of token (l/16)*4 + l%4), lane l gets
++// the 8 FP32 sums of rows (l & ~2) + {0, 2} x tokens (l & 2) + {0, 1, 4, 5}.
++//
++// mm_ids_helper sorts the (token, slot) pairs by expert and cuts them into tiles of at most T = 8*NTT pairs of one expert.
++// A CUDA block takes one tile and a range of row groups (NR warps, 32 rows each). Per step, 128 K values:
++//   - each warp copies 136 bytes (4 blocks of Q8_0) of its 32 rows into shared memory with coalesced loads,
++//     then lane l decodes row l (reading the rows directly, each lane a piece of a different row, is much slower);
++//   - the block copies the FP16 activations of the tile's tokens into shared memory, shared by its warps;
++//   - all loads of the next step go to registers while the current step is computed.
++// Decoding: code + 128 under 0x64 is FP16 1024 + 128 + q; subtracting 1152 gives q exactly and one multiplication by d
++// rounds d*q once, as ggml's FP16 dequantization does.
++//
++// Activations: mmq_volta_id_prep converts each src1 column to FP16 after scaling it by a power of two that puts its
++// largest magnitude in [2^14, 2^15): exact, so the range of FP32 inputs is kept; the scale is undone in FP32 when the
++// sums are stored. A non-finite column is not scaled, so it gives non-finite results as an FP32 computation would.
++//
++// V100, 256 experts of 512 x 2048, 8 per token, 1024 tokens (test-backend-ops perf, ids uniform): 1187 -> 670 us per
++// call, 2048 x 512: 1316 -> 824 us. The kernel alone takes 650 us, of which the loads without any computation take
++// 500 (285 MB of weights, and the activations once per row group), the computation without loads 390.
++// 8 or 12 token tiles per block (fewer passes over the weights of experts with many tokens) are not faster in a model.
++
++#define MMQ_VID_STEP_K     128                  // K values per step
++#define MMQ_VID_UNITS      17                   // 8-byte units per row and step: 4 blocks of 34 bytes
++#define MMQ_VID_STEP_BYTES (8*MMQ_VID_UNITS)
++#define MMQ_VID_ACT_STRIDE (MMQ_VID_STEP_K + 8) // halves per token in shared memory: +16 B so 8 tokens hit distinct banks
++#define MMQ_VID_NTT        6                    // token tiles (8 tokens each) per block
++#define MMQ_VID_NR         8                    // warps per block
++#define MMQ_VID_STEPS      16                   // steps per block that a block should have at least (if there are as many)
++
++// One block of 256 threads per src1 column.
++static __global__ void mmq_volta_id_prep(const float * __restrict__ x, half * __restrict__ xp, float * __restrict__ xs, const int K) {
++    const int64_t col = blockIdx.x;
++    const float * xc  = x + col*K;
++
++    // largest magnitude of the column (fmaxf ignores NaN; a NaN still propagates through the products)
++    float amax = 0.0f;
++    for (int i = threadIdx.x; i < K; i += blockDim.x) {
++        amax = fmaxf(amax, fabsf(xc[i]));
++    }
++#pragma unroll
++    for (int offset = 16; offset > 0; offset >>= 1) {
++        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
++    }
++    __shared__ float wmax[8];
++    if (threadIdx.x % WARP_SIZE == 0) {
++        wmax[threadIdx.x / WARP_SIZE] = amax;
++    }
++    __syncthreads();
++    amax = wmax[0];
++#pragma unroll
++    for (int w = 1; w < 8; ++w) {
++        amax = fmaxf(amax, wmax[w]);
++    }
++    // k with amax*2^k in [2^14, 2^15), from the exponent bits; |k| <= 112 keeps 2^k and 2^-k normal FP32 numbers.
++    // 0 for an all-zero or non-finite column.
++    const int ebits = (__float_as_int(amax) >> 23) & 0xFF;
++    const int k = (amax > 0.0f && ebits < 0xFF) ? max(-112, min(112, 141 - ebits)) : 0;
++    const float scale = __int_as_float((127 + k) << 23);
++    for (int i = threadIdx.x; i < K; i += blockDim.x) {
++        xp[col*K + i] = __float2half(xc[i]*scale);
++    }
++    if (threadIdx.x == 0) {
++        xs[col] = __int_as_float((127 - k) << 23);
++    }
++}
++
++#if defined(VOLTA_MMA_AVAILABLE)
++static __device__ __forceinline__ uint4 mmq_vid_ldg4(const void * p) {
++    uint4 v;
++    asm volatile("ld.global.nc.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
++    return v;
++}
++
++static __device__ __forceinline__ uint2 mmq_vid_ldg2(const void * p) {
++    uint2 v;
++    asm volatile("ld.global.nc.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p));
++    return v;
++}
++
++// D += A*B for 32 rows x 8 tokens x 4 K
++static __device__ __forceinline__ void mmq_vid_mma(float (&D)[8], const uint32_t a0, const uint32_t a1, const uint32_t b0, const uint32_t b1) {
++    asm("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
++        "{%0, %1, %2, %3, %4, %5, %6, %7}, {%8, %9}, {%10, %11}, {%0, %1, %2, %3, %4, %5, %6, %7};"
++        : "+f"(D[0]), "+f"(D[1]), "+f"(D[2]), "+f"(D[3]), "+f"(D[4]), "+f"(D[5]), "+f"(D[6]), "+f"(D[7])
++        : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
++}
++
++// One step for row `lane` (its 17 units at `my`, shared memory) and the first ntt token tiles (bp: this lane's B token
++// of tile 0 at the start of the step, tile tt at + tt*8*MMQ_VID_ACT_STRIDE).
++// Block b starts at byte 34*b, which is 2 bytes into a 32-bit word for odd b: d is the low or high half of word
++// 34*b/4, the codes follow and are realigned with funnel shifts for even b.
++template <int ntt>
++static __device__ __forceinline__ void mmq_vid_step(const uint2 * my, const half * bp, float (&acc)[MMQ_VID_NTT][8]) {
++    const half2 c1152 = __half2half2(__int2half_rn(1152));
++#pragma unroll
++    for (int b = 0; b < MMQ_VID_STEP_K/32; ++b) {
++        const int  w0  = (34*b) / 4;
++        const bool odd = b % 2 == 1; // d in the high half of word w0, codes from word w0 + 1
++        const int  u0  = w0 / 2;
++        const int  o   = w0 % 2;
++        const int  nu  = (o + (odd ? 8 : 9)) / 2 + 1; // units that hold the words w0 .. w0 + 8 (9 for even b)
++        uint32_t W[12];
++#pragma unroll
++        for (int u = 0; u < nu; ++u) {
++            const uint2 v = my[u0 + u];
++            W[2*u + 0] = v.x;
++            W[2*u + 1] = v.y;
++        }
++        const uint32_t d16 = odd ? W[o] >> 16 : W[o] & 0xFFFF;
++        const half2 d2 = __half2half2(__ushort_as_half(d16));
++        uint32_t Q[8];
++#pragma unroll
++        for (int k = 0; k < 8; ++k) {
++            Q[k] = odd ? W[o + 1 + k] : __funnelshift_r(W[o + k], W[o + k + 1], 16);
++        }
++#pragma unroll
++        for (int w = 0; w < 4; ++w) {
++            uint32_t A[4];
++#pragma unroll
++            for (int h = 0; h < 2; ++h) {
++                const uint32_t x = Q[2*w + h] ^ 0x80808080; // bytes q + 128
++                const uint32_t blo = __byte_perm(x, 0x64646464, 0x4140);
++                const uint32_t bhi = __byte_perm(x, 0x64646464, 0x4342);
++                const half2 lo = __hsub2(*reinterpret_cast<const half2 *>(&blo), c1152);
++                const half2 hi = __hsub2(*reinterpret_cast<const half2 *>(&bhi), c1152);
++                const half2 a = __hmul2(lo, d2), c = __hmul2(hi, d2);
++                A[2*h + 0] = *reinterpret_cast<const uint32_t *>(&a);
++                A[2*h + 1] = *reinterpret_cast<const uint32_t *>(&c);
++            }
++            // 4 token tiles at a time: their B fragments stay in registers, and the two instructions of a token tile,
++            // which depend on each other, are kept apart
++#pragma unroll
++            for (int t0 = 0; t0 < ntt; t0 += 4) {
++                uint4 B[4];
++#pragma unroll
++                for (int tt = t0; tt < ntt && tt < t0 + 4; ++tt) {
++                    B[tt - t0] = *reinterpret_cast<const uint4 *>(bp + tt*8*MMQ_VID_ACT_STRIDE + 32*b + 8*w);
++                }
++#pragma unroll
++                for (int tt = t0; tt < ntt && tt < t0 + 4; ++tt) {
++                    mmq_vid_mma(acc[tt], A[0], A[1], B[tt - t0].x, B[tt - t0].y);
++                }
++#pragma unroll
++                for (int tt = t0; tt < ntt && tt < t0 + 4; ++tt) {
++                    mmq_vid_mma(acc[tt], A[2], A[3], B[tt - t0].z, B[tt - t0].w);
++                }
++            }
++        }
++    }
++}
++#endif // defined(VOLTA_MMA_AVAILABLE)
++
++// blockIdx.y: tile of mm_ids_helper, blockIdx.x: range of rgb row groups. N is a multiple of 32.
++static __global__ void __launch_bounds__(MMQ_VID_NR*WARP_SIZE, 1) mul_mat_q8_0_volta_id(
++        const char * __restrict__ vx, const half * __restrict__ xp, const float * __restrict__ xs,
++        const int32_t * __restrict__ ids_src1, const int32_t * __restrict__ ids_dst,
++        const ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec, float * __restrict__ dst,
++        const int N, const int K, const int row_pitch, const int64_t expert_pitch, const int64_t s1d, const int rgb) {
++#if defined(VOLTA_MMA_AVAILABLE)
++    constexpr int U   = MMQ_VID_UNITS;
++    constexpr int NTT = MMQ_VID_NTT;
++    constexpr int T   = 8*NTT;
++    constexpr int NT  = MMQ_VID_NR*WARP_SIZE;
++    constexpr int SU  = MMQ_VID_STEP_K/8;     // 16-byte activation units per token and step
++    constexpr int AU  = (T*SU + NT - 1) / NT; // per thread and step
++    static_assert(T <= NT, "the first T threads load the tile's ids");
++    static_assert(NTT <= 8, "mmq_vid_step dispatch");
++    static_assert((NT*U) % 2 == 0, "the activations are read as 16-byte units");
++
++    extern __shared__ uint2 mmq_vid_smem[];
++    half  * act  = reinterpret_cast<half *>(mmq_vid_smem + NT*U);
++    int   * scol = reinterpret_cast<int *>(act + T*MMQ_VID_ACT_STRIDE); // src1 column of the tile's tokens
++    int   * dcol = scol + T;                                             // their dst column
++    float * sc   = reinterpret_cast<float *>(dcol + T);                  // their activation scale
++
++    const ggml_cuda_mm_id_tile_spec ts = tile_spec[blockIdx.y];
++    const int ncols = ts.col_high - ts.col_low;
++    if (ncols <= 0) {
++        return;
++    }
++    const int nt = (ncols + 7) / 8;
++    const char * x = vx + int64_t(ts.expert)*expert_pitch;
++
++    if (threadIdx.x < T) {
++        int   s = 0;
++        int   d = 0;
++        float f = 0.0f;
++        if (int(threadIdx.x) < ncols) {
++            s = ids_src1[ts.col_low + threadIdx.x];
++            d = ids_dst[ts.col_low + threadIdx.x];
++            f = xs[s];
++        }
++        scol[threadIdx.x] = s;
++        dcol[threadIdx.x] = d;
++        sc[threadIdx.x]   = f;
++    }
++    __syncthreads();
++
++    const int lane = threadIdx.x % WARP_SIZE;
++    const int warp = threadIdx.x / WARP_SIZE;
++    const int G    = (N + NT - 1) / NT;
++    const int g0   = blockIdx.x*rgb;
++    const int g1   = min(G, g0 + rgb);
++    const int nsb  = K / MMQ_VID_STEP_K;
++    const int tb   = (lane / 16)*4 + lane % 4; // token of this lane's B fragments
++
++    uint2 * stage = mmq_vid_smem + warp*WARP_SIZE*U;
++
++    // Weights: 17 loads of 8 bytes per lane and step. Consecutive lanes load consecutive units of a row: load i of lane
++    // l is unit f % 17 of row f / 17 with f = 32*i + l, stored as [row][unit], which is index f. Returns its byte offset.
++    auto w_off = [&](const int i) {
++        const int rb = (WARP_SIZE*i) / U;        // row of lane 0
++        const int t1 = U*(rb + 1) - WARP_SIZE*i; // first lane of the next row
++        const int r  = rb + (lane >= t1) + (lane >= t1 + U);
++        return r*row_pitch + 8*(WARP_SIZE*i + lane - U*r);
++    };
++
++    // Activations: the units this thread copies per step, unit u % SU of token u / SU. Padding tokens are not copied,
++    // their sums are not stored.
++    const half * ap[AU];
++#pragma unroll
++    for (int a = 0; a < AU; ++a) {
++        const int u   = threadIdx.x + a*NT;
++        const int tok = u / SU;
++        ap[a] = tok < ncols ? xp + int64_t(scol[min(tok, T - 1)])*K + 8*(u % SU) : nullptr; // ncols <= T
++    }
++
++    uint2 wreg[U];
++    uint4 areg[AU];
++    // g: row group, sb: step. Warps past N (in the last row group) load nothing and store nothing.
++    auto issue = [&](const int g, const int sb) {
++        const int row0 = g*NT + warp*WARP_SIZE;
++        if (row0 < N) {
++            const char * wp = x + int64_t(row0)*row_pitch + sb*MMQ_VID_STEP_BYTES;
++#pragma unroll
++            for (int i = 0; i < U; ++i) {
++                wreg[i] = mmq_vid_ldg2(wp + w_off(i));
++            }
++        }
++#pragma unroll
++        for (int a = 0; a < AU; ++a) {
++            if (ap[a] != nullptr) {
++                areg[a] = mmq_vid_ldg4(ap[a] + MMQ_VID_STEP_K*sb);
++            }
++        }
++    };
++
++    if (g0 < g1) {
++        issue(g0, 0);
++    }
++    for (int g = g0; g < g1; ++g) {
++        float acc[NTT][8] = {};
++
++        for (int sb = 0; sb < nsb; ++sb) {
++            __syncthreads(); // the previous step is no longer read
++#pragma unroll
++            for (int i = 0; i < U; ++i) {
++                stage[WARP_SIZE*i + lane] = wreg[i];
++            }
++#pragma unroll
++            for (int a = 0; a < AU; ++a) {
++                if (ap[a] != nullptr) {
++                    const int u = threadIdx.x + a*NT;
++                    *reinterpret_cast<uint4 *>(act + (u / SU)*MMQ_VID_ACT_STRIDE + 8*(u % SU)) = areg[a];
++                }
++            }
++            if (sb + 1 < nsb) {
++                issue(g, sb + 1);
++            } else if (g + 1 < g1) {
++                issue(g + 1, 0);
++            }
++            __syncthreads();
++
++            const uint2 * my = stage + lane*U;
++            const half  * bp = act + tb*MMQ_VID_ACT_STRIDE;
++#define MMQ_VID_CASE(n) case n: if constexpr (NTT >= n) { mmq_vid_step<n>(my, bp, acc); } break;
++            switch (nt) {
++                MMQ_VID_CASE(1) MMQ_VID_CASE(2) MMQ_VID_CASE(3) MMQ_VID_CASE(4)
++                MMQ_VID_CASE(5) MMQ_VID_CASE(6) MMQ_VID_CASE(7) MMQ_VID_CASE(8)
++            }
++#undef MMQ_VID_CASE
++        }
++
++        const int row0 = g*NT + warp*WARP_SIZE + (lane & ~2);
++        if (row0 < N) {
++#pragma unroll
++            for (int tt = 0; tt < NTT; ++tt) {
++                if (tt < nt) {
++#pragma unroll
++                    for (int e = 0; e < 8; ++e) {
++                        const int tok = 8*tt + (lane & 2) + (e & 5);
++                        if (tok < ncols) {
++                            dst[int64_t(dcol[tok])*s1d + row0 + (e & 2)] = acc[tt][e]*sc[tok];
++                        }
++                    }
++                }
++            }
++        }
++    }
++#else
++    GGML_UNUSED_VARS(vx, xp, xs, ids_src1, ids_dst, tile_spec, dst, N, K, row_pitch, expert_pitch, s1d, rgb);
++    NO_DEVICE_CODE;
++#endif // defined(VOLTA_MMA_AVAILABLE)
++}
++
++// GGML_CUDA_MMQ_VOLTA_ID=n: use the kernel from n (token, slot) pairs per expert on average, 0 or unset = off.
++static int mmq_volta_id_min_avg() {
++    static const int min_avg = [] {
++        const char * env = getenv("GGML_CUDA_MMQ_VOLTA_ID");
++        return env != nullptr ? atoi(env) : 0;
++    }();
++    return min_avg;
++}
++
++bool ggml_cuda_should_use_mmq_volta_id(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst, const int cc) {
++    const int min_avg = mmq_volta_id_min_avg();
++    if (min_avg <= 0 || cc != GGML_CUDA_CC_VOLTA || ggml_cuda_highest_compiled_arch(cc) != GGML_CUDA_CC_VOLTA) {
++        return false;
++    }
++    if (src0->type != GGML_TYPE_Q8_0 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32) {
++        return false;
++    }
++    // the activations are converted to scaled FP16: not if the graph asks to keep them in F32 or BF16
++    const ggml_prec prec_src1 = ggml_prec_get_src(dst, 1);
++    if (prec_src1 != GGML_PREC_UNDEFINED && prec_src1 < GGML_PREC_F16) {
++        return false;
++    }
++    const int64_t K             = src0->ne[0];
++    const int64_t n_expert_used = ids->ne[0];
++    // the weights are read with 8-byte loads, 136 bytes per row and step; a warp takes 32 whole rows
++    if (K % MMQ_VID_STEP_K != 0 || src0->ne[1] % WARP_SIZE != 0 || (uintptr_t) src0->data % 8 != 0 ||
++            src0->nb[1] != size_t(K/32*sizeof(block_q8_0)) || src0->nb[2] % 8 != 0 || src0->ne[3] != 1) {
++        return false;
++    }
++    if (!ggml_is_contiguous(src1) || src1->ne[3] != 1 || (src1->ne[1] != 1 && src1->ne[1] != n_expert_used)) {
++        return false;
++    }
++    if (dst->nb[0] != sizeof(float) || dst->nb[2] != size_t(n_expert_used)*dst->nb[1] || ids->nb[0] != sizeof(int32_t)) {
++        return false;
++    }
++    if (src1->ne[2] >= (1 << 22) || n_expert_used >= (1 << 10)) {
++        return false; // limits of mm_ids_helper
++    }
++    return src1->ne[2]*n_expert_used >= int64_t(min_avg)*src0->ne[2];
++}
++
++void ggml_cuda_mul_mat_q_volta_id(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
++    GGML_TENSOR_BINARY_OP_LOCALS
++
++    constexpr int T  = 8*MMQ_VID_NTT;
++    constexpr int NT = MMQ_VID_NR*WARP_SIZE;
++    cudaStream_t stream = ctx.stream();
++
++    const int64_t n_expert_used = ids->ne[0];
++    const int64_t npairs        = ne12*n_expert_used;
++    const int     ntj           = (npairs + T - 1)/T + ne02;
++    GGML_ASSERT(ntj <= 65535); // gridDim.y
++
++    ggml_cuda_pool_alloc<int32_t>                   ids_src1(ctx.pool(), npairs);
++    ggml_cuda_pool_alloc<int32_t>                   ids_dst(ctx.pool(), npairs);
++    ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tile_spec(ctx.pool(), ntj);
++    ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(),
++        ne02, ne12, n_expert_used, ne11, T, ids->nb[1]/sizeof(int32_t), nb12/nb11, /*write_inverse =*/ false, stream);
++    CUDA_CHECK(cudaGetLastError());
++
++    const int64_t ncols_src1 = ne11*ne12;
++    ggml_cuda_pool_alloc<half>  xp(ctx.pool(), ncols_src1*ne10);
++    ggml_cuda_pool_alloc<float> xs(ctx.pool(), ncols_src1);
++    mmq_volta_id_prep<<<ncols_src1, 256, 0, stream>>>((const float *) src1->data, xp.get(), xs.get(), ne10);
++    CUDA_CHECK(cudaGetLastError());
++
++    const size_t smem = size_t(NT)*MMQ_VID_STEP_BYTES + size_t(T)*MMQ_VID_ACT_STRIDE*sizeof(half) + size_t(T)*(2*sizeof(int) + sizeof(float));
++    CUDA_SET_SHARED_MEMORY_LIMIT(mul_mat_q8_0_volta_id, smem);
++
++    // A block takes as many row groups as give it MMQ_VID_STEPS steps: its first loads are not overlapped with work.
++    const int G   = (ne01 + NT - 1) / NT;
++    const int nsb = ne00 / MMQ_VID_STEP_K;
++    const int rgb = std::max(1, std::min(G, (MMQ_VID_STEPS + nsb - 1) / nsb));
++    const dim3 grid((G + rgb - 1) / rgb, ntj, 1);
++    mul_mat_q8_0_volta_id<<<grid, NT, smem, stream>>>(
++        (const char *) src0->data, xp.get(), xs.get(), ids_src1.get(), ids_dst.get(), tile_spec.get(), (float *) dst->data,
++        ne01, ne00, int(nb01), nb02, nb1/sizeof(float), rgb);
++    CUDA_CHECK(cudaGetLastError());
++}
+diff --git a/ggml/src/ggml-cuda/mmq-volta-id.cuh b/ggml/src/ggml-cuda/mmq-volta-id.cuh
+new file mode 100644
+index 0000000..8384dd7
+--- /dev/null
++++ b/ggml/src/ggml-cuda/mmq-volta-id.cuh
+@@ -0,0 +1,8 @@
++#pragma once
++
++#include "common.cuh"
++
++// MUL_MAT_ID with Q8_0 weights on Volta FP16 tensor cores. dst is the MUL_MAT_ID node, it holds the src1 precision requested by the graph.
++bool ggml_cuda_should_use_mmq_volta_id(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst, int cc);
++
++void ggml_cuda_mul_mat_q_volta_id(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst);
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index a79c068..3a297bd 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -14076,6 +14076,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     // CUDA few-row MMQ for MUL_MAT_ID: strided experts, more than 32 experts
+     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32,  16, 4, true,  72, 13, 2048, 80));
+     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 128, 8, false, 72, 16, 2048));
++
++    // Q8_0 experts with many tokens per expert (Volta: GGML_CUDA_MMQ_VOLTA_ID takes the ones with rows in multiples of 32)
++    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32,  16, 4, true,   512,  64, 2048));
++    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32,  16, 4, false, 2048,  64,  512));
++    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32,   8, 2, true,    96,  33,  256));
++    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32,   8, 8, false,  288,  40,  512));
++    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32,   4, 2, true,    64, 200,  128));
++    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32,   4, 2, false, 1088, 131,  384));
++    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32,  32, 8, true,    64,  13, 2048, 80));
++    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32,   8, 4, false,  256,  90,  768, 300));
++    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32,   8, 4, false,  100,  90,  256));
++    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 256, 8, true,   512, 256, 2048));
++    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 256, 8, false, 2048, 256,  512));
++    test_cases.emplace_back(new test_mul_mat_id_dup(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8, 4, false, 128, 77, 512));
++    test_cases.emplace_back(new test_mul_mat_id_dup(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8, 4, true,  128, 77, 512));
+     // CUDA few-row MMQ for NVFP4 (also in the loop above): 8-bit src1 (by default and with GGML_PREC_Q8) from 7 tokens (DGX Spark: 9),
+     // 4-bit src1 only with GGML_PREC_Q4, from 6 tokens (DGX Spark: 8), K = 8 units and not a multiple of 256
+     for (int64_t n : {7, 8, 9, 21, 24}) {
+@@ -16350,6 +16365,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+         }
+     }
+ 
++    // qwen4-35b-a3b: expert gate/up and down
++    for (int bs : {16, 32, 64, 128, 256, 512, 1024}) {
++        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 256, 8, true,   512, bs, 2048));
++        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 256, 8, false, 2048, bs,  512));
++    }
++
+     // qwen3-30b-a3b
+     for (int bs : {1, 4, 8, 32, 64, 128, 256, 512}) {
+         for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ4_XS}) {
+-- 
+2.53.0
+
