@@ -400,10 +400,28 @@ switch, server restarted for each run, tokens/s:
 
 Decode speed, memory and power are unchanged. Retrieval 3 of 3 with paths in every run.
 
-**Two speeds at 958K.** The seven 958K runs fall into two groups about 14 % apart (five slow, two fast) with either
-setting; the four cards draw 564–599 W in the slow runs and 627–636 W in the fast ones. Cause not found. The 958K
-row of section 8 (3997) lies in the range of the fast group; a comparison of layer splits at that depth made the same day with
-two runs each is not reliable.
+**Two speeds at 958K: the NUMA node of the process (found later the same evening).** The seven 958K runs fall
+into two groups about 14 % apart (five slow, two fast) with either setting; the four cards draw 564–599 W in the
+slow runs and 627–636 W in the fast ones. The box has two sockets and all four cards are on node 1; `llama-server`
+was started without binding and landed on either node. With `numactl`, 958K prompt, `-ts 10,11,10,11`, tokens/s:
+
+| CPUs | memory | 958K |
+| --- | --- | --- |
+| node 1 | node 1 | 4246, 4256 |
+| node 1 | not bound (first touch on node 1) | 4255 |
+| node 0 | node 1 | 3904 |
+| node 1 | node 0 | 3647 |
+| node 0 | node 0 | 3724, 3725 |
+
+The gap grows with depth (speed per 100K tokens from the server log): 3 % at 100K, 7 % at 400K, 15–27 % from
+500K. Bound to node 1, two starts agree within 0.5 % at every depth (958K: 4277, 4269) and the output is
+bit-identical to the unbound runs. **Every table in this note was measured unbound**, so numbers from different
+server starts carry up to that much chance; comparisons within one start do not. The off / on table above holds:
+its 958K rows separate by group. The layer splits measured again on node 1, 2 runs each: `-ts 10,10,11,11` reads
+101K at 6095 / 6124, 426K at 5886 / 5900 and 958K at 4364 / 4367 tokens/s against 5916 / 5928, 5591 / 5589 and
+4277 / 4269 for `10,11,10,11`. Not explained: why host memory on the far node costs more the deeper the prompt
+(the copies between devices are direct with `GGML_CUDA_P2P`), and why the devices are only 60–70 % busy beyond
+500K on the near node.
 
 **Accuracy** (`bench/micro/mmid_acc.cpp`: the op against a double-precision product of the dequantized weights and
 the FP32 activations, model shapes, 256 tokens): NMSE of MMQ 2.9e-5 with normal activations and 1.3e-4 when 0.5 %
